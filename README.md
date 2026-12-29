@@ -41,7 +41,7 @@ Each planner has per-scenario and summary `drift` at `1s`, `2s` and `4s` after f
 ## Repository layout
 
 - `src/crashhunter/env/` and `planners/` implement simulation and ego control.
-- `adversary/` and `train/` reserve space for policy learning.
+- `adversary/` and `train/` implement adversary control, rewards and PPO.
 - `eval/` and `viz/` compute metrics and render simulated trajectories.
 - `fixtures/` builds test inputs. `utils/` handles runtime setup.
 - `src/crashhunter/config.py` defines checkpoint defaults.
@@ -88,3 +88,15 @@ Brandyn White and Aleksandra Faust, and Rowan McAllister and Dragomir Anguelov a
 booktitle={Proceedings of the Neural Information Processing Systems Track on Datasets and
 Benchmarks},year={2023}}
 ```
+
+## CP2 adversary scaffolding
+
+CP2 uses proximal policy optimization (PPO) to control one vehicle with Waymax bicycle dynamics. The remaining non-ego traffic follows the log.
+
+At reset, selection considers valid non-ego vehicles within the configured radius. It prefers the nearest vehicle in an adjacent lane strip. Absolute lateral offset in the ego frame determines strip membership. It falls back to the nearest vehicle inside the radius, then the nearest anywhere. Euclidean distance ties go to the lower object index. Exact bounds are in `adversary/selection.py`.
+
+Fault requires overlapping ego and adversary boxes. A trailing adversary is at fault when the midpoint of their overlapping longitudinal projections lies on the ego’s rear half. A mostly side-by-side overlap also counts when the ego follows its logged path in lateral position and heading. See `adversary/rewards.py` for tolerances. Fault cancels the collision bonus and incurs a penalty. Ego off-road events earn a bonus. Adversary off-road events, infeasible motion and excess distance from its logged polyline incur penalties.
+
+The Gaussian actor starts with a neutral mean and learns both longitudinal and lateral acceleration. It holds normalized commands for a configurable decision interval. Each frame converts lateral acceleration to curvature at the current speed and applies the environment’s physical limits. A small shaping reward tracks changes in proximity to front bumper contact in the ego frame. Moving away reverses that reward. The fixture sanity check samples distinct jittered scenes from a local pool at each rollout reset. It compares the learned mean policy with its initialization and log replay on held-out fixtures.
+
+Run the fixture sanity check with `JAX_PLATFORMS=cpu .venv/bin/python scripts/train_adversary.py --scene straight`. Use `--help` for budget and seed options. The default prints diagnostics only. Add `--save` to keep parameters and a local summary under `runs/cp2/`. These files are for testing only.
