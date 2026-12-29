@@ -70,7 +70,12 @@ class CP1PlannerConfig(_Checkpoint):
 
 @dataclass(frozen=True)
 class CP2AdversaryConfig(_Checkpoint):
+    horizon: int | None = None
+    jitter: float = 0.3
+    drift_threshold_m: float = 4.0
     num_envs: int = 64
+    decision_interval: int = 5
+    front_progress_reward: float = 2.0
     rollout_length: int = 80
     epochs: int = 4
     minibatches: int = 8
@@ -111,3 +116,18 @@ def get_config(cp: int | str):
 
 def to_dict(config):
     return asdict(config)
+
+
+def fixture_sanity_config():
+    """Small local PPO exercise."""
+    return CP2AdversaryConfig(
+        num_envs=64,
+        rollout_length=40,
+        horizon=40,
+        total_steps=64 * 40 * 120,
+        epochs=4,
+        minibatches=2,
+        lr=0.005,
+        jitter=0.15,
+        entropy_coef=0.003,
+    )
