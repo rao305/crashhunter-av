@@ -1,0 +1,61 @@
+# Python environments, caches, and builds
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Local notes and configuration
+AGENTS.md
+WORKFLOW.md
+ROADMAP.md
+CLAUDE.md
+.github/copilot-instructions.md
+.github/prompts/
+.codex/
+.opencode/
+.aider*
+
+# Run artifacts
+/data/
+/runs/
+/checkpoints/
+/outputs/
+/results/
+/logs/
+/artifacts/
+wandb/
+
+# Large files
+*.mp4
+*.gif
+*.webm
+*.msgpack
+*.ckpt
+*.pt
+*.pth
+*.npz
+*.pkl
+*.safetensors
+*.tfrecord*
+*.orbax*
+
+# Credentials
+*credentials*.json
+application_default_credentials.json
+*.pem
+*.key
+.env
+.env.*
+
+# OS and editor files
+.DS_Store
+.vscode/
+.idea/
