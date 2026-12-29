@@ -1,0 +1,116 @@
+"""Evaluate three planners on the same held-out scenes."""
+
+import argparse
+import hashlib
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+
+import jax
+
+from crashhunter.config import CP1PlannerConfig
+from crashhunter.data.manifests import DATASET, ensure_gcs, load_manifest
+from crashhunter.data.womd import batches, scenes
+from crashhunter.env.rollout import rollout
+from crashhunter.eval.bootstrap import bootstrap_ci
+from crashhunter.eval.metrics import baseline_metrics, write_metrics_json
+from crashhunter.planners import bc
+from crashhunter.planners.idm import ego_action
+from crashhunter.utils.gcp_credentials import cleanup_credentials, setup_credentials
+
+CHECKPOINT = Path("checkpoints/cp1.msgpack")
+OUTPUT = Path("results/cp1_baselines.json")
+VALIDATION = Path("manifests/validation.json")
+
+
+def git_sha():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def summarize(rows):
+    result = {}
+    for metric in ("collision", "offroad", "progress"):
+        values = [row[metric] for row in rows]
+        mean, low, high = bootstrap_ci(values)
+        entry = {"ci95": [low, high], "n": len(values)}
+        if metric == "progress":
+            entry.update(mean=mean)
+        else:
+            entry.update(rate=mean, count=sum(values))
+        result[metric] = entry
+    return result
+
+
+def evaluate(iterator, checkpoint, output, manifest_sha, cfg):
+    started = datetime.now(UTC)
+    policy = bc.planner(bc.load(checkpoint))
+    horizon = cfg.data.horizon
+
+    def run(state):
+        start = state.timestep + 1
+        replay = state.replace(
+            sim_trajectory=state.log_trajectory, timestep=state.timestep + horizon
+        )
+        return dict(
+            log_replay=baseline_metrics(replay, start),
+            idm=baseline_metrics(rollout(state, horizon, ego_action), start),
+            bc=baseline_metrics(rollout(state, horizon, policy), start),
+        )
+
+    simulate = jax.jit(jax.vmap(run))
+    rows = {name: [] for name in ("log_replay", "idm", "bc")}
+    for ids, states in batches(iterator, cfg.scene_batch):
+        results = jax.device_get(simulate(states))
+        for name, metrics in results.items():
+            for i, key in enumerate(ids):
+                rows[name].append(
+                    dict(scenario_id=key, **{k: v[i].item() for k, v in metrics.items()})
+                )
+    n = len(rows["bc"])
+    if n != cfg.data.num_val_scenarios:
+        raise ValueError("Unexpected validation count")
+    summary = {name: summarize(records) for name, records in rows.items()}
+    meta = dict(
+        dataset=DATASET,
+        split=cfg.data.val_split,
+        manifest_sha256=manifest_sha,
+        N=n,
+        configs=dict(bc=cfg.to_dict(), idm=dict(desired_vel=10, lookahead_m=10), log_replay={}),
+        checkpoint_sha256=hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest(),
+        git_commit=git_sha(),
+        started=started.isoformat(),
+        finished=datetime.now(UTC).isoformat(),
+        devices=list(map(str, jax.devices())),
+    )
+    write_metrics_json(output, dict(meta=meta, planners=summary, scenarios=rows))
+
+
+def run_validation(cfg, manifest=VALIDATION, checkpoint=CHECKPOINT, output=OUTPUT):
+    split = cfg.data.val_split
+    m = load_manifest(manifest, split, cfg.data)
+    evaluate(scenes(split, manifest, cfg.data), checkpoint, output, m["sha256"], cfg)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, default=VALIDATION)
+    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
+    parser.add_argument("--output", type=Path, default=OUTPUT)
+    args = parser.parse_args()
+    path = setup_credentials()
+    if path is None:
+        raise SystemExit("Missing pod credentials")
+    try:
+        ensure_gcs()
+        run_validation(CP1PlannerConfig(), **vars(args))
+    finally:
+        cleanup_credentials(path)
+
+
+if __name__ == "__main__":
+    main()

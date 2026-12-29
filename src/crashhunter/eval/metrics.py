@@ -8,6 +8,8 @@ import jax.numpy as jnp
 from waymax import metrics
 from waymax.metrics.comfort import KinematicsInfeasibilityMetric
 
+from crashhunter.features import project
+
 
 @jax.jit
 def _aggregate(state, start_step):
@@ -36,7 +38,7 @@ def _aggregate(state, start_step):
         valid = active & mask & result.valid[:, ego]
         return jnp.sum(jnp.where(valid, result.value[:, ego], 0)) / jnp.maximum(valid.sum(), 1)
 
-    progress = metrics.ProgressionMetric().compute(state).value
+    progress = progression(state)
     return dict(
         collision=values(overlap).any(),
         offroad=values(offroad).any(),
@@ -59,3 +61,38 @@ def write_metrics_json(path, metrics):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n")
+
+
+def progression(state):
+    """Without paths use final projection / full valid logged arc, zero for stationary logs."""
+    if state.sdc_paths is not None:
+        return metrics.ProgressionMetric().compute(state).value
+    ego = jnp.argmax(state.object_metadata.is_sdc)
+    log = state.log_trajectory
+    arc, ends, _, _ = project(
+        log.xy[ego], log.valid[ego], state.sim_trajectory.xy[ego, state.timestep]
+    )
+    return arc / jnp.maximum(ends[-1], 1e-8)
+
+
+def baseline_metrics(state, start):
+    """Compute only the ego road-edge distances, avoiding all-object map queries."""
+    from waymax.metrics.roadgraph import is_offroad
+
+    ego = jnp.argmax(state.object_metadata.is_sdc)
+
+    def measure(t):
+        tr = state.replace(timestep=t).current_sim_trajectory
+        overlap = metrics.OverlapMetric().compute_overlap(tr)
+        single = jax.tree.map(lambda a: a[ego, None, :], tr)
+        active = (t >= start) & (t <= state.timestep) & tr.valid[ego, 0]
+        return active & (overlap.value[ego] > 0), active & is_offroad(
+            single, state.roadgraph_points
+        )[0]
+
+    collision, offroad = jax.lax.map(measure, jnp.arange(state.log_trajectory.num_timesteps))
+    return dict(
+        collision=collision.any(),
+        offroad=offroad.any(),
+        progress=jnp.clip(progression(state), 0, 1),
+    )
