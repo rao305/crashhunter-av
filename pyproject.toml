@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crashhunter"
+version = "0.1.0"
+description = "Closed-loop planner stress testing and retraining in Waymax"
+license = "MIT"
+authors = [{name="Rohit Rao"}]
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "waymo-waymax", "jax[cpu]>=0.4.30", "flax>=0.8", "optax>=0.2",
+    "numpy>=1.26", "imageio>=2.34", "imageio-ffmpeg>=0.5", "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6", "pre-commit>=3.5"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv.sources]
+waymo-waymax = { git = "https://github.com/waymo-research/waymax.git", rev = "a64dfec9be8576b60d9cecc94f406d9812d4a7d0" }
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+markers = ["slow: longer simulation checks"]
