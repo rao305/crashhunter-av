@@ -10,6 +10,7 @@ times="logs/times_${stamp}.tsv"
 archive=${OUT_TARBALL:-/workspace/crashhunter_cp1_artifacts.tar.gz}
 export PATH="$HOME/.local/bin:$PATH"
 export PYTHONUNBUFFERED=1
+# shellcheck disable=SC2034  # read inside the EXIT trap
 begin=$SECONDS
 trap 'printf "Total elapsed %ss\n" "$((SECONDS-begin))" | tee -a "$log"' EXIT
 
