@@ -38,6 +38,11 @@ SPLITS = ("training", "validation")
 
 
 def pack(root, times, log, archive):
+    files = (RESULT, CALIBRATION, PARAMS, LOSSES, TUNING, BANK, BANK.with_suffix(".json"))
+    pack_files(root, times, log, archive, files, "11-pack")
+
+
+def pack_files(root, times, log, archive, files, stage):
     start = time.monotonic()
     durations = {
         key: int(value) for key, value in (line.split() for line in times.read_text().splitlines())
@@ -51,21 +56,11 @@ def pack(root, times, log, archive):
     )
     archive.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive, "w:gz") as tar:
-        for path in (
-            RESULT,
-            CALIBRATION,
-            PARAMS,
-            LOSSES,
-            TUNING,
-            BANK,
-            BANK.with_suffix(".json"),
-            log,
-            times,
-        ):
+        for path in (*files, log, times):
             tar.add(path, recursive=False)
         for split in SPLITS:
             tar.add(root / split / "index.json", arcname=f"cache/{split}/index.json")
-        durations["11-pack"] = round(time.monotonic() - start, 3)
+        durations[stage] = round(time.monotonic() - start, 3)
         path = log.parent / "run_info.json"
         write_metrics_json(path, info)
         tar.add(path, arcname="run_info.json")

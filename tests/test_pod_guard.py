@@ -127,3 +127,62 @@ def test_install_failure_tail(pod, tmp_path):
     tail = result.stdout.split("CP2 FAILED stage=1-install rc=7\n")[1].splitlines()
     assert tail[:50] == (tmp_path / "logs/run").read_text().splitlines()[-50:]
     assert tail[50:] == ["runpodctl remove pod rc=0"]
+
+
+@pytest.mark.parametrize("disable", [True, False])
+def test_cp3_preflight(pod, tmp_path, disable):
+    stub, run = pod
+    stub("nvidia-smi", "exit 1")
+    result = run("scripts/pod_run_cp3.sh", AUTO_TERMINATE_ON_FAILURE=str(int(not disable)))
+    assert result.returncode and "CP3 FAILED stage=0-preflight rc=1" in result.stdout
+    assert (tmp_path / "calls").exists() != disable
+    assert not (tmp_path / "uv-called").exists()
+
+
+def test_cp3_idle(pod, tmp_path):
+    stub, run = pod
+    stub("nvidia-smi", "sleep 20")
+    result = run(
+        "scripts/pod_run_cp3.sh",
+        HEARTBEAT_SECONDS="0.05",
+        IDLE_MINUTES="0.005",
+        WATCHDOG_POLL_SECONDS="0.05",
+    )
+    assert result.returncode == 124
+    assert "CP3 FAILED stage=0-preflight rc=124 reason=idle" in result.stdout
+    assert (tmp_path / "calls").read_text() == "remove pod test-pod\n"
+
+
+def test_cp3_digest(pod, tmp_path):
+    stub, run = pod
+    stub("nvidia-smi", "echo GPU")
+    (tmp_path / "torch.py").write_text("""
+class cuda:
+    def is_available(): return True
+class ones:
+    def __init__(self,*args,**kwargs): pass
+    def __add__(self,n): return self
+    def item(self): return 2
+""")
+    (tmp_path / "cp1.msgpack").write_bytes(b"mock")
+    result = run("scripts/pod_run_cp3.sh", BC_CHECKPOINT_SHA256="wrong")
+    assert result.returncode and "BC_CHECKPOINT SHA256 mismatch" in result.stdout
+    assert not (tmp_path / "uv-called").exists()
+
+
+def test_cp3_mining(pod, tmp_path):
+    _, run = pod
+    script = "scripts/pod_run_cp3.sh"
+    (tmp_path / "extra.npz").write_bytes(b"mock")
+    result = run(
+        script, CP3_TRAIN_BANK="extra.npz", CP3_TRAIN_BANK_SHA256="bad", CP3_SELECT_EVERY="300"
+    )
+    assert "CP3_TRAIN_BANK SHA256 mismatch" in result.stdout
+    assert "CP3_SELECT_EVERY=300" in result.stdout
+    body = (tmp_path / script).read_text()
+    assert (
+        body.index("stage 5-cache")
+        < body.index("unset GOOGLE_APPLICATION_CREDENTIALS_JSON")
+        < body.index("stage 5b-mine")
+        < body.index("stage 6-train")
+    )

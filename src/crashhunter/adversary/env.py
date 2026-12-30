@@ -67,7 +67,7 @@ def reset(scene, config=DEFAULT_CONFIG):
     return s, observe(s)
 
 
-def step(s, action, config=DEFAULT_CONFIG, *, replay=False, planner=None):
+def step(s, action, config=DEFAULT_CONFIG, *, replay=False, planner=None, live=True):
     scene, i = s.scene, s.index
     if planner is None:
         planner = make_idm_planner(**asdict(config.idm))
@@ -75,7 +75,7 @@ def step(s, action, config=DEFAULT_CONFIG, *, replay=False, planner=None):
     controlled = scene.object_metadata.is_sdc
     update = getattr(planner, "dynamics", MODEL).compute_update(planner(scene), current)
     if not replay:
-        adversary = jnp.arange(scene.num_objects) == i
+        adversary = (jnp.arange(scene.num_objects) == i) & live
         u = clip_action(action, current.speed[i, 0])
         control = dt.Action(
             data=jnp.broadcast_to(u, (scene.num_objects, 2)), valid=adversary[:, None]

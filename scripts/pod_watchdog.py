@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 
-def main(mode, target):
+def main(mode, target, prefix=None):
     start = time.monotonic()
     if mode == "--heartbeat":
         while True:
@@ -22,9 +22,15 @@ def main(mode, target):
         time.sleep(poll)
         size = log.stat().st_size if log.exists() else 0
         if size != previous:
-            start = time.monotonic()
+            progress = True
+            if prefix == "CP3" and size > previous:
+                with log.open("rb") as stream:
+                    stream.seek(previous)
+                    progress = any(not line.startswith(b"heartbeat stage=") for line in stream)
+            if progress:
+                start = time.monotonic()
             previous = size
-        elif time.monotonic() - start >= idle:
+        if time.monotonic() - start >= idle:
             os.kill(int(target), signal.SIGUSR1)
             return
 
