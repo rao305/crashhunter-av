@@ -96,3 +96,18 @@ def load(directory, index):
 
 def batch(pool, ids):
     return jax.tree.map(lambda x: x[ids], pool)
+
+
+def selected(directory, index, ids):
+    """Read selected rows without materializing the validation pool."""
+    start = 0
+    for name in index["shards"]:
+        with np.load(Path(directory) / name) as shard:
+            end = start + len(shard["timestep"])
+            entries = index["entries"][start:end]
+            rows = [i for i, entry in enumerate(entries) if entry["scenario_id"] in ids]
+            if rows:
+                pool = restore({key: shard[key][rows] for key in shard.files})
+                for j, i in enumerate(rows):
+                    yield entries[i]["scenario_id"], batch(pool, j)
+            start = end

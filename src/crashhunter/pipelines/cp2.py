@@ -58,6 +58,29 @@ def pack(root, times, log, archive):
         tar.add(path, arcname="run_info.json")
 
 
+def run_config():
+    c = cp2_real_config()
+    data = replace(
+        c.data,
+        data_path=os.getenv("WOMD_ROOT"),
+        training_path=os.getenv("WOMD_TRAINING_PATH"),
+        validation_path=os.getenv("WOMD_VALIDATION_PATH"),
+    )
+    return replace(c, data=data)
+
+
+def make_target(ego, hashes, checkpoint=None):
+    planner = None
+    target = dict(ego=ego, bc_checkpoint_sha256=None, manifest_sha256=hashes)
+    if ego == "bc":
+        checkpoint = checkpoint or Path(os.getenv("BC_CHECKPOINT", "/workspace/cp1.msgpack"))
+        target["bc_checkpoint_sha256"] = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+        model = bc.load(checkpoint)
+        target["bc_spec"] = model["spec"]
+        planner = bc.planner(model)
+    return planner, target
+
+
 def run(args):
     root = Path(os.getenv("CP2_CACHE", "/workspace/cache/cp2"))
     trace = root / "validation_trace.npz"
@@ -68,14 +91,8 @@ def run(args):
         return pack(root, *args.paths)
     if stage == "mine":
         return mine(json.loads(RESULT.read_text()), trace, BANK)
-    c = cp2_real_config()
-    data = replace(
-        c.data,
-        data_path=os.getenv("WOMD_ROOT"),
-        training_path=os.getenv("WOMD_TRAINING_PATH"),
-        validation_path=os.getenv("WOMD_VALIDATION_PATH"),
-    )
-    c = replace(c, data=data)
+    c = run_config()
+    data = c.data
     paths = {s: Path("manifests") / f"{s}.json" for s in SPLITS}
     manifests = {s: load_manifest(paths[s], s, data) for s in SPLITS}
     if set(manifests["training"]["scenario_ids"]) & set(manifests["validation"]["scenario_ids"]):
@@ -93,14 +110,7 @@ def run(args):
     for s, index in indices.items():
         if index["manifest_sha256"] != hashes[s] or index["total"] != manifests[s]["count"]:
             raise ValueError("Cache manifest mismatch")
-    planner = None
-    target = dict(ego=args.ego, bc_checkpoint_sha256=None, manifest_sha256=hashes)
-    if args.ego == "bc":
-        checkpoint = Path(os.getenv("BC_CHECKPOINT", "/workspace/cp1.msgpack"))
-        target["bc_checkpoint_sha256"] = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
-        model = bc.load(checkpoint)
-        target["bc_spec"] = model["spec"]
-        planner = bc.planner(model)
+    planner, target = make_target(args.ego, hashes)
     split = "validation" if stage == "eval" else "training"
     pool = cache.load(root / split, indices[split])
     if stage == "tune":

@@ -17,9 +17,9 @@ FLAGS = ("kinematic_infeasible", "adversary_offroad", "log_drift", "at_fault")
 FIELDS = ("x", "y", "yaw", "vel_x", "vel_y", "valid")
 
 
-def simulate(params, scene, c, planner, replay):
+def simulate(params, scene, c, planner, replay, *, seed=0, full=False):
     final, detail = episode(
-        params, scene, jax.random.key(0), c, c.horizon, replay, True, planner, trace=True
+        params, scene, jax.random.key(seed), c, c.horizon, replay, seed == 0, planner, trace=True
     )
     tr = final.scene.sim_trajectory
     m = scene.object_metadata
@@ -54,6 +54,8 @@ def simulate(params, scene, c, planner, replay):
                 tracks[f"{prefix}_{field}"] = jnp.where(
                     times <= t, getattr(tr, field)[index, times], False if field == "valid" else 0.0
                 )
+    if full:
+        return row, tracks, final.scene, hit
     return row, tracks
 
 
@@ -83,6 +85,16 @@ def summary(rows):
     return result
 
 
+def scenario_row(data, name):
+    row = {k: v.item() for k, v in data.items()}
+    row["scenario_id"] = name
+    row["realism_penalty"] = any(row[k] for k in FLAGS)
+    row["category"] = CATEGORIES[row["category"]] if row["collided"] else None
+    if not row["collided"]:
+        row["first_collision_step"] = None
+    return row
+
+
 def evaluate(params, pool, entries, c, planner, meta, output, trace_path):
     start = time.monotonic()
     result = dict(meta=meta)
@@ -99,14 +111,9 @@ def evaluate(params, pool, entries, c, planner, meta, output, trace_path):
             if tracks:
                 chunks.append({k: v[: len(part)] for k, v in tracks.items()})
             for j, entry in enumerate(part):
-                row = {k: v[j].item() for k, v in data.items()}
+                row = scenario_row({k: v[j] for k, v in data.items()}, entry["scenario_id"])
                 if row["adversary_index"] != entry["adversary_index"]:
                     raise ValueError("Cached selection mismatch")
-                row["scenario_id"] = entry["scenario_id"]
-                row["realism_penalty"] = any(row[k] for k in FLAGS)
-                row["category"] = CATEGORIES[row["category"]] if row["collided"] else None
-                if not row["collided"]:
-                    row["first_collision_step"] = None
                 steps += row["steps_executed"]
                 rows.append(row)
         if chunks:
