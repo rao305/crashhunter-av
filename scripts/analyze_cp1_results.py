@@ -5,6 +5,8 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
+
 
 def analyze(scenarios, limit):
     replay = scenarios["log_replay"]
@@ -14,6 +16,31 @@ def analyze(scenarios, limit):
     }
     for planner, rows in scenarios.items():
         print(f"{planner} N={len(rows)}")
+        for metric, field in (
+            ("collision", "timestep"),
+            ("offroad", "timestep"),
+            ("offroad", "max_signed_distance"),
+        ):
+            values = [
+                detail[field] for r in rows if field in (detail := r.get(metric + "_detail", {}))
+            ]
+            if values:
+                print(
+                    f"  {metric} {field} p25/50/75",
+                    *[f"{x:.3f}" for x in np.quantile(values, [0.25, 0.5, 0.75])],
+                )
+        for key in ("1s", "2s", "4s"):
+            samples = [r["drift"][key] for r in rows if key in r.get("drift", {})]
+            if samples:
+                for field in ("position_m", "lateral_m"):
+                    values = [s[field] for s in samples]
+                    print(
+                        f"  {key} {field} mean/median/p90",
+                        *[
+                            f"{x:.3f}"
+                            for x in (np.mean(values), np.median(values), np.percentile(values, 90))
+                        ],
+                    )
         groups = defaultdict(list)
         for row in rows:
             key = row["scenario_id"]

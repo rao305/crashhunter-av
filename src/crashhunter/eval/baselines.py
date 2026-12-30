@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
+import numpy as np
 from waymax import datatypes
 
 from crashhunter.config import CP1PlannerConfig
@@ -21,14 +23,45 @@ from crashhunter.eval.metrics import (
     scenario_record,
     write_metrics_json,
 )
+from crashhunter.features import MODEL, examples
 from crashhunter.planners import bc
 from crashhunter.planners.idm import make_idm_planner
+from crashhunter.planners.tracking import Tracker, control
 from crashhunter.utils.gcp_credentials import cleanup_credentials, setup_credentials
 from crashhunter.utils.revision import git_sha
 
 CHECKPOINT = Path("checkpoints/cp1.msgpack")
 OUTPUT = Path("results/cp1_baselines.json")
 VALIDATION = Path("manifests/validation.json")
+
+
+def distribution(values):
+    values = np.asarray(values)
+    q = np.quantile(values, [0.25, 0.5, 0.75, 0.9])
+    return dict(n=len(values), mean=float(values.mean()), p25=q[0], median=q[1], p75=q[2], p90=q[3])
+
+
+def open_loop(state, horizon, predict, tracker):
+    x, y, mask, _ = examples(state, horizon)
+    pred = predict(x)
+    error = jnp.linalg.norm(pred - y, axis=-1)
+    times = state.timestep + jnp.arange(horizon)
+    log = state.log_trajectory
+    ego = jnp.argmax(state.object_metadata.is_sdc)
+
+    def compare(t, points):
+        expert = MODEL.inverse(log, state.object_metadata, t)
+        return jnp.abs(
+            control(points, log.speed[ego, t], tracker) - expert.data[ego]
+        ), expert.valid[ego, 0]
+
+    delta, valid = jax.vmap(compare)(times, pred)
+    return dict(
+        ade_m=((error * mask).sum(-1) / jnp.maximum(mask.sum(-1), 1), mask.any(-1)),
+        fde_m=(error[:, -1], mask[:, -1]),
+        accel_mae_m_s2=(delta[:, 0], valid),
+        curvature_mae_per_m=(delta[:, 1], valid),
+    )
 
 
 def summarize(rows):
@@ -48,6 +81,11 @@ def summarize(rows):
         rate, low, high = bootstrap_ci(flags)
         categories[category] = dict(n=len(rows), count=sum(flags), rate=rate, ci95=[low, high])
     result["collision_categories"] = categories
+    result["drift"] = {}
+    for key in ("1s", "2s", "4s"):
+        samples = [r["drift"][key] for r in rows if key in r["drift"]]
+        if samples:
+            result["drift"][key] = {k: distribution([s[k] for s in samples]) for k in samples[0]}
     return result
 
 
@@ -55,7 +93,11 @@ def evaluate(iterator, checkpoint, output, manifest_sha, cfg):
     clock = time.perf_counter()
     ego_action = make_idm_planner(**asdict(cfg.idm))
     started = datetime.now(UTC)
-    policy = bc.planner(bc.load(checkpoint))
+    loaded = bc.load(checkpoint)
+    policy = bc.planner(loaded)
+    predict = bc.predictor(loaded)
+    tracker = Tracker(**loaded["spec"]["tracker"])
+    diagnostics = {}
     horizon = cfg.data.horizon
 
     def run(state):
@@ -64,6 +106,7 @@ def evaluate(iterator, checkpoint, output, manifest_sha, cfg):
             0, horizon, lambda _, s: datatypes.update_state_by_log(s, 1), state
         )
         return dict(
+            open_loop=open_loop(state, horizon, predict, tracker),
             log_replay=baseline_metrics(replay, start),
             idm=baseline_metrics(rollout(state, horizon, ego_action), start),
             bc=baseline_metrics(rollout(state, horizon, policy), start),
@@ -76,6 +119,8 @@ def evaluate(iterator, checkpoint, output, manifest_sha, cfg):
         if (initial + horizon >= states.log_trajectory.num_timesteps).any():
             raise ValueError("Incomplete rollout: horizon exceeds log")
         results = jax.device_get(simulate(states))
+        for key, (values, valid) in results.pop("open_loop").items():
+            diagnostics.setdefault(key, []).extend(values[valid].tolist())
         for name, metrics in results.items():
             for i, key in enumerate(ids):
                 row = scenario_record(metrics, i)
@@ -89,6 +134,7 @@ def evaluate(iterator, checkpoint, output, manifest_sha, cfg):
     if n != cfg.data.num_val_scenarios:
         raise ValueError("Unexpected validation count")
     summary = {name: summarize(records) for name, records in rows.items()}
+    summary["bc"]["open_loop"] = {k: distribution(v) for k, v in diagnostics.items() if v}
     elapsed = time.perf_counter() - clock
     meta = dict(
         eval_wall_seconds=elapsed,
@@ -98,7 +144,7 @@ def evaluate(iterator, checkpoint, output, manifest_sha, cfg):
         manifest_sha256=manifest_sha,
         N=n,
         configs=dict(
-            bc=cfg.to_dict(),
+            bc=dict(**cfg.to_dict(), checkpoint_spec=loaded["spec"]),
             idm=dict(
                 **asdict(cfg.idm), dynamics="StateDynamics", lookahead_from_current_position=False
             ),

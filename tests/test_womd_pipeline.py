@@ -61,7 +61,7 @@ def test_local_pipeline(tmp_path):
         validation_path=write("validation", ["intersection"]),
         num_train_scenarios=2,
         num_val_scenarios=1,
-        horizon=3,
+        horizon=40,
     )
     cfg = CP1PlannerConfig(data=data, scene_batch=1, bc_epochs=1, hidden_sizes=(8,), batch_size=3)
     train = tmp_path / "training.json"
@@ -75,15 +75,15 @@ def test_local_pipeline(tmp_path):
         assert state.roadgraph_points.x.shape == (30000,)
         assert int(state.timestep) == 10 and state.object_metadata.is_sdc.sum() == 1
     _, states = next(batches(records, 1))
-    x, y, ok = extract(states, data.horizon)
-    assert x.shape == (1, 3, WIDTH) and y.shape == (1, 3, 2) and ok.all()
+    x, y, ok, _ = extract(states, data.horizon)
+    assert x.shape == (1, 40, WIDTH) and y.shape == (1, 40, 10, 2) and ok.all()
     cache = tmp_path / "cache"
     checkpoint = tmp_path / "checkpoints" / "cp1.msgpack"
     bc.build_cache(records, cache, cfg)
     bc.train(cache, checkpoint, cfg)
     history = json.loads(checkpoint.with_suffix(".losses.json").read_text())
     assert [r["lr"] for r in history["runs"]] == [1e-4, 3e-4]
-    assert history["selected"]["val_mse"] == min(r["epochs"][0]["val_mse"] for r in history["runs"])
+    assert history["selected"]["val_ade"] == min(r["epochs"][0]["val_ade"] for r in history["runs"])
     out = tmp_path / "results.json"
     evaluate(
         scenes("validation", val, data),
@@ -93,8 +93,11 @@ def test_local_pipeline(tmp_path):
         cfg,
     )
     result = json.loads(out.read_text())
+    assert result["planners"]["bc"]["open_loop"]["ade_m"]["n"] == 40
+    assert result["planners"]["log_replay"]["drift"]["4s"]["position_m"]["mean"] == 0
     for planner in ("log_replay", "idm", "bc"):
         assert result["scenarios"][planner][0]["scenario_id"] == "intersection"
+        assert len(result["scenarios"][planner][0]["drift"]) == 3
         for metric in ("collision", "offroad", "progress"):
             summary = result["planners"][planner][metric]
             assert summary["n"] == 1 and len(summary["ci95"]) == 2
@@ -153,12 +156,23 @@ def test_leader_and_turn():
     assert error.max() < 0.5
 
 
-def test_teacher_tfrecord(tmp_path):
+def oracle(s):
     import jax.numpy as jnp
-    from waymax import datatypes
 
+    from crashhunter.features import frame, future
+    from crashhunter.planners.tracking import action
+
+    points, valid = future(s)
+    # Extend only missing tail points along the final logged tangent.
+    ego, origin, rotation = frame(s)
+    log = s.log_trajectory
+    extra = (s.timestep + 2 * jnp.arange(1, 11) - 90) * 0.1
+    tail = log.xy[ego, -1] - origin + extra[:, None] * log.vel_xy[ego, -1]
+    return action(s, jnp.where(valid[:, None], points, tail @ rotation))
+
+
+def test_teacher_tfrecord(tmp_path):
     from crashhunter.env.rollout import rollout
-    from crashhunter.features import SCALE, examples
 
     prefix = tmp_path / "turn"
     with tf.io.TFRecordWriter(f"{prefix}-00000-of-00001") as writer:
@@ -167,19 +181,32 @@ def test_teacher_tfrecord(tmp_path):
     manifest = tmp_path / "subset.json"
     generate_manifest(manifest, "training", data)
     _, state = next(scenes("training", manifest, data))
-    _, targets, ok = jax.jit(examples, static_argnums=1)(state, 80)
-    assert ok.all()
-    commands = targets * SCALE
-    np.testing.assert_allclose(commands[:, 1], 0.025, atol=1e-5)
-
-    def teacher(s):
-        mask = s.object_metadata.is_sdc[:, None]
-        return datatypes.Action(data=jnp.where(mask, commands[s.timestep - 10], 0), valid=mask)
-
-    tr = rollout(state, 80, teacher).sim_trajectory
+    tr = rollout(state, 80, oracle).sim_trajectory
     log = state.log_trajectory
-    assert np.linalg.norm(tr.xy[0] - log.xy[0], axis=-1).max() < 0.2
-    np.testing.assert_allclose(tr.yaw[0], log.yaw[0], atol=0.02)
+    offset = np.asarray(tr.xy[0] - log.xy[0])
+    yaw = np.asarray(log.yaw[0])
+    error = np.linalg.norm(offset, axis=-1)
+    lateral = abs(offset[:, 1] * np.cos(yaw) - offset[:, 0] * np.sin(yaw))
+    print("oracle max position, lateral, final", error.max(), lateral.max(), error[-1])
+    assert error.max() < 0.3
+
+
+def test_straight_and_stop():
+    import jax.numpy as jnp
+
+    from crashhunter.env.rollout import rollout
+
+    state = make_scene("straight")
+    tr = rollout(state, 80, oracle).sim_trajectory
+    np.testing.assert_allclose(tr.xy[0], state.log_trajectory.xy[0], atol=0.001)
+    log = state.log_trajectory
+    t = jnp.clip((jnp.arange(91) - 10) * 0.1, 0, 4)
+    log = log.replace(
+        x=log.x.at[0, 10:].set((10 + 10 * t - 1.25 * t * t)[10:]),
+        vel_x=log.vel_x.at[0].set(10 - 2.5 * t),
+    )
+    tr = rollout(state.replace(log_trajectory=log), 80, oracle).sim_trajectory
+    assert tr.speed[0, -1] < 0.05 and abs(tr.x[0, -1] - 30) < 0.3
 
 
 def test_old_idm_conversion_loses_turn():

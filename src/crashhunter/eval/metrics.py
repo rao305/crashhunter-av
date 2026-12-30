@@ -157,7 +157,19 @@ def baseline_metrics(state, start):
     off = jnp.argmax(outside)
     log_valid = state.log_trajectory.valid[ego]
     progress, stationary = route_progress(state, start - 1, state.timestep)
+    log = state.log_trajectory
+    drift = {}
+    for seconds in (1, 2, 4):
+        t = start - 1 + 10 * seconds
+        offset = tr.xy[ego, t] - log.xy[ego, t]
+        yaw = log.yaw[ego, t]
+        drift[f"{seconds}s"] = dict(
+            valid=(t <= state.timestep) & tr.valid[ego, t] & log_valid[t],
+            position_m=jnp.linalg.norm(offset),
+            lateral_m=offset @ jnp.array([-jnp.sin(yaw), jnp.cos(yaw)]),
+        )
     return dict(
+        drift=drift,
         collision=hits.any(),
         offroad=outside.any(),
         progress=jnp.clip(progress, 0, 1),
@@ -187,6 +199,7 @@ def baseline_metrics(state, start):
 def scenario_record(batch, i):
     """Retain all simultaneous contacts, using first object slot for summary counts."""
     row = jax.tree.map(lambda a: a[i].tolist(), batch)
+    row["drift"] = {k: v for k, v in row["drift"].items() if v.pop("valid")}
     contacts = row.pop("contacts")
     if row["collision"]:
         objects = []
