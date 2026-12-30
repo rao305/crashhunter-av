@@ -7,7 +7,7 @@ def test_script():
     script = Path("scripts/pod_run_cp1.sh")
     subprocess.run(["bash", "-n", script], check=True)
     if shutil.which("shellcheck"):
-        subprocess.run(["shellcheck", script], check=True)
+        subprocess.run(["shellcheck", "-x", script], check=True)
     text = script.read_text()
     assert "set -euo pipefail" in text and "set -x" not in text
     assert "echo $GOOGLE" not in text
@@ -77,3 +77,25 @@ def test_archive_revision(tmp_path, monkeypatch):
     with tarfile.open("out.tar.gz") as archive:
         info = json.load(archive.extractfile("run_info.json"))
     assert info["git_commit"] == "fixture" and "git_sha" not in info
+
+
+def test_cp2_scripts(tmp_path):
+    import hashlib
+
+    finish = Path("scripts/pod_finish.sh")
+    for script in (finish, Path("scripts/pod_run_cp2.sh"), Path("scripts/pod_render_cp2.sh")):
+        subprocess.run(["bash", "-n", script], check=True)
+        if shutil.which("shellcheck"):
+            subprocess.run(["shellcheck", "-x", script], check=True)
+    archive = tmp_path / "fake"
+    archive.write_bytes(b"TEST ONLY")
+    env = dict(OUT_TARBALL=str(archive), RUNPOD_POD_ID="fake", PATH="/usr/bin:/bin")
+    for expected in (None, "wrong", hashlib.sha256(archive.read_bytes()).hexdigest()):
+        if expected:
+            env["EXPECTED_SHA256"] = expected
+        result = subprocess.run(["bash", finish], env=env, capture_output=True, text=True)
+        assert (
+            (result.returncode == 0)
+            == ("Dry run" in result.stdout)
+            == (expected == hashlib.sha256(archive.read_bytes()).hexdigest())
+        )

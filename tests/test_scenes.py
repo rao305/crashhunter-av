@@ -59,7 +59,7 @@ def test_rollout(scene):
 
 def test_batch():
     batch = batch_scenes(*(make_scene(name, seed=3, jitter=0.2) for name in SCENES))
-    assert batch.shape == (3,)
+    assert batch.shape == (len(SCENES),)
     batch.validate()
 
 

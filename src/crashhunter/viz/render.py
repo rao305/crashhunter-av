@@ -8,13 +8,17 @@ import imageio_ffmpeg
 from waymax import visualization
 
 
-def render_mp4(state, path, fps=10, start_step=0):
+def check_ffmpeg():
     try:
         executable = imageio_ffmpeg.get_ffmpeg_exe()
     except RuntimeError as exc:
         raise RuntimeError("MP4 rendering requires ffmpeg") from exc
     if not shutil.which(executable):
         raise RuntimeError("MP4 rendering requires an executable ffmpeg")
+
+
+def render_mp4(state, path, fps=10, start_step=0):
+    check_ffmpeg()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     config = dict(front_x=48, back_x=48, front_y=48, back_y=48, px_per_meter=4)

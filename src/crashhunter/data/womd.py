@@ -1,5 +1,7 @@
 """Read selected records in order, with TensorFlow confined to CPU."""
 
+from bisect import bisect_right
+
 import jax
 import tensorflow as tf
 from waymax import datatypes
@@ -45,13 +47,28 @@ def initial_state(fields):
     return datatypes.update_state_by_log(state, 10)
 
 
-def scenes(split, manifest, config=DEFAULT_DATA):
+def scenes(split, manifest, config=DEFAULT_DATA, *, ids=None):
     m = load_manifest(manifest, split, config)
     pattern, *_ = split_spec(split, config)
     files = dataloader_utils.generate_sharded_filenames(pattern)
     cfg = DatasetConfig(path=pattern)
-    pending = set(m["scenario_ids"])
-    ds = filtered_records([files[i] for i in m["shards"]], m["scenario_ids"])
+    files = [files[i] for i in m["shards"]]
+    names = m["scenario_ids"]
+    if ids is not None:
+        # Manifests preserve record order but omit shard lengths. Probe boundaries.
+        positions = {name: i for i, name in enumerate(names)}
+        if not set(ids) <= positions.keys():
+            raise ValueError("Scenario absent from manifest")
+        starts = [0]
+        for path in files[1:]:
+            first = next(iter(tf.data.TFRecordDataset(path).take(1)))
+            starts.append(positions[scenario_id(first).numpy().decode()])
+
+        selected = {bisect_right(starts, positions[name]) - 1 for name in ids}
+        files = [files[i] for i in sorted(selected)]
+        names = list(ids)
+    pending = set(names)
+    ds = filtered_records(files, names)
     ds = ds.map(
         lambda key, raw: (key, preprocess(raw, cfg, config.max_num_objects)), num_parallel_calls=4
     )
