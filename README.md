@@ -20,7 +20,7 @@ CP1 selects 10,000 training and 2,000 held-out official validation scenarios fro
 
 Waymax replays the first 11 frames. WOMD simulation keeps all 128 object slots by default. A smaller cap retains the SDC first, then the nearest valid objects by planar distance to the SDC at frame 10 (zero-based), breaking ties in record order. Fixture scenes are unchanged.
 
-IDM is a kinematics-free reference baseline. Waymax StateDynamics moves pose-to-pose without bicycle limits. CP2 and CP3 will attack and harden BC/PPO under Waymax InvertibleBicycleModel. The CP1 BC acceptance targets are off-road ≤ 10% and collision ≤ 15% on the same 2,000 validation scenarios.
+IDM is a kinematics-free reference baseline. Waymax StateDynamics moves pose-to-pose without bicycle limits. CP2 attacks BC and CP3 will harden the planner under Waymax InvertibleBicycleModel. The CP1 BC acceptance targets are off-road ≤ 10% and collision ≤ 15% on the same 2,000 validation scenarios.
 
 IDM uses Waymax's free-road target of 30 m/s to avoid forcing highway traffic down to urban speeds without reading future speeds. It checks current traffic boxes along the logged ego route every metre for 50 m plus 30 m of headway. Only the detection corridor extends straight past the last waypoint. Waymax StateDynamics applies interpolated poses directly and holds at the route end. Traffic follows the log for both planners.
 
@@ -89,7 +89,7 @@ booktitle={Proceedings of the Neural Information Processing Systems Track on Dat
 Benchmarks},year={2023}}
 ```
 
-## CP2 adversary scaffolding
+## CP2 WOMD adversary
 
 CP2 uses proximal policy optimization (PPO) to control one vehicle with Waymax bicycle dynamics. The remaining non-ego traffic follows the log.
 
@@ -100,3 +100,11 @@ Fault requires overlapping ego and adversary boxes. A trailing adversary is at f
 The Gaussian actor starts with a neutral mean and learns both longitudinal and lateral acceleration. It holds normalized commands for a configurable decision interval. Each frame converts lateral acceleration to curvature at the current speed and applies the environment’s physical limits. A small shaping reward tracks changes in proximity to front bumper contact in the ego frame. Moving away reverses that reward. The fixture sanity check samples distinct jittered scenes from a local pool at each rollout reset. It compares the learned mean policy with its initialization and log replay on held-out fixtures.
 
 Run the fixture sanity check with `JAX_PLATFORMS=cpu .venv/bin/python scripts/train_adversary.py --scene straight`. Use `--help` for budget and seed options. The default prints diagnostics only. Add `--save` to keep parameters and a local summary under `runs/cp2/`. These files are for testing only.
+
+### GPU pod run
+
+Follow the [CP2 runbook](docs/cp2_pod_runbook.md) to upload the CP1 BC checkpoint and launch `bash scripts/pod_run_cp2.sh`. The default target uses CP1 features, waypoint prediction, tracking and bicycle dynamics at every frame. Set `CP2_EGO=idm` for the secondary StateDynamics target.
+
+CP2 verifies the committed CP1 manifests and filters the selected vehicle once per scenario at frame 10. The logged ego must be valid. The selected valid non-SDC vehicle must be within 30 m, valid through frame 90 and moving at least 1 m/s at frame 10 or on average over frames 11–90. Each split index records qualifying counts and the first rejection reason. The compressed cache retains every CP1 object, frame and map point.
+
+Tune two learning rates on training candidates, reserving a fixed 5% for collision rate minus realism-penalty rate. Retrain from scratch on all training candidates. Compare deterministic attacks with log replay on the same qualifying validation scenes. The archive contains paired results, checkpoints and a mining bank of collisions unique to the trained condition. The pod remains up for retrieval. Verify the downloaded checksum before manual termination.
