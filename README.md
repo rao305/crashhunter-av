@@ -42,10 +42,10 @@ Note: CPU re-rollout (same 60 held-out bank scenes, same checkpoints) matched BC
 
 Clips are GitHub Release assets: selected examples, not representative.
 
-- [CP2 trained adversary causes a side collision with the BC planner that log replay does not; the adversary is not at fault](https://github.com/rao305/crashhunter-av/releases/download/RELEASE_TAG/cp2_bc_crash_75ae707721eb23b4.mp4)
-- [held-out bank scene, retrained adversary; BC has a not-at-fault side collision at 3.8 s, robust avoids it](https://github.com/rao305/crashhunter-av/releases/download/RELEASE_TAG/cp3_heldout_save_retrained_1dba07c89b34f576.mp4)
-- [held-out bank scene, retrained adversary; BC has a not-at-fault side collision at 4.8 s, robust avoids it](https://github.com/rao305/crashhunter-av/releases/download/RELEASE_TAG/cp3_heldout_save_retrained_951282de886533f5.mp4)
-- [held-out bank scene, retrained adversary; BC has a not-at-fault side collision at 3.0 s, robust avoids it](https://github.com/rao305/crashhunter-av/releases/download/RELEASE_TAG/cp3_heldout_save_retrained_e0420d0bab440a4d.mp4)
+- [CP2 trained adversary causes a side collision with the BC planner that log replay does not; the adversary is not at fault](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp2_bc_crash_75ae707721eb23b4.mp4)
+- [held-out bank scene, retrained adversary; BC has a not-at-fault side collision at 3.8 s, robust avoids it](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp3_heldout_save_retrained_1dba07c89b34f576.mp4)
+- [held-out bank scene, retrained adversary; BC has a not-at-fault side collision at 4.8 s, robust avoids it](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp3_heldout_save_retrained_951282de886533f5.mp4)
+- [held-out bank scene, retrained adversary; BC has a not-at-fault side collision at 3.0 s, robust avoids it](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp3_heldout_save_retrained_e0420d0bab440a4d.mp4)
 
 `scripts/render_cp2_clips.py` renders CP2 clips; with `--compare bc-robust` it renders BC and the robust planner side by side on the same scenario and adversary.
 
