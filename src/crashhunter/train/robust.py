@@ -86,9 +86,11 @@ def terms(scene, start, previous, info, c):
     ix = scene.timestep + jnp.arange(-2, 1)
     signals = motion.signals(tr.speed[ego, ix], tr.yaw[ego, ix], tr.valid[ego, ix], c)
     progress = route_progress(scene, start)[0]
+    at_fault = info["ego_collision"] & info["adversary_at_fault"]
     return progress, dict(
         progress=c.progress_weight * (progress - previous),
-        collision=-c.collision_cost * info["ego_collision"],
+        collision_not_at_fault=info["ego_collision"] & ~at_fault,
+        collision_at_fault=at_fault,
         offroad=-c.offroad_cost * info["ego_offroad"],
         jerk=-c.jerk_cost * jax.nn.relu(jnp.nan_to_num(signals["jerk"][-1]) - c.jerk_limit),
         lateral=-c.lateral_cost
@@ -120,12 +122,20 @@ def episode(params, adversary, scene, live, key, c, a, model, tracker):
         )
         progress, parts = terms(nxt.scene, state.start, previous, info, c)
         parts = jax.tree.map(lambda v: jnp.where(done, 0.0, v), parts)
+        reward = (
+            parts["progress"]
+            + parts["offroad"]
+            + parts["jerk"]
+            + parts["lateral"]
+            + parts["deviation"]
+            - c.collision_cost * parts["collision_not_at_fault"]
+        )
         data = dict(
             obs=x,
             z=z,
             logp=ppo.log_prob(z, mean, ls),
             value=VALUE.apply(params["value"], x)[0],
-            reward=sum(parts.values()),
+            reward=reward,
             mask=~done,
             done=done | terminal,
         )
