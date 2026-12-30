@@ -52,6 +52,41 @@ Each iteration samples 256 training candidates. PPO holds a command for five fra
 
 Inspect `results/cp2_adversary.json` for manifest denominators (10,000 training and 2,000 validation), rejection counts, configuration, timing and hashes. Both modes use only qualifying validation scenes with the same ego planner. Collision categories use CP1's first overlapping slot and scenario bootstrap intervals over all candidates. Collision steps are absolute frame indices. Fault share uses collided scenes only and is null without collisions. Realism flags cover any kinematic infeasibility, adversary off-road, more than 4 m from its logged polyline or adversary fault. Maximum divergence measures distance to the time-matched logged position. Evaluation throughput counts executed frames across both modes.
 
+## Clips
+
+After `CP2 DONE`, keep the pod running until you retrieve and verify the clips. The bank lacks the map and surrounding traffic. Reuse the live validation cache and the original BC checkpoint. On the receiving machine upload the source revision containing the renderer and record its SHA.
+
+```bash
+git archive --format=tar.gz HEAD > /tmp/cp2-source.tar.gz
+git rev-parse HEAD
+scp -P "$POD_PORT" /tmp/cp2-source.tar.gz "root@$POD_HOST:/workspace/"
+```
+
+On the same pod unpack over the checkout to preserve `.venv`. Supply the renderer revision printed above and reuse any custom `CP2_CACHE`, `BC_CHECKPOINT` or `OUT_TARBALL` settings.
+
+```bash
+cd /workspace/crashhunter
+tar -xzf /workspace/cp2-source.tar.gz
+GIT_COMMIT='<renderer-sha>' bash scripts/pod_render_cp2.sh
+```
+
+The launcher extracts the run archive into `/workspace/cp2_artifacts` if needed. Set `CP2_ARTIFACTS` to a separate directory per run to avoid reusing a previous extraction. Set `RENDER_IDS` to space-separated bank IDs or adjust `RENDER_TOP_K` (default 4). Selection favors clean entries, rotates through collision categories and breaks ties by collision frame and ID.
+
+The left panel replays the selected vehicle's log. The right runs the trained policy. Both use the evaluation ego planner. Each panel freezes at its terminal frame. Seed zero must reproduce the bank collision frame, category and valid adversary positions within 0.05 m, with collision-free replay. For additional unchecked policy samples invoke `.venv/bin/python scripts/render_cp2_clips.py --artifacts /workspace/cp2_artifacts --seeds 0 1 2` directly. The CLI writes to `clips/cp2` by default. Use `--allow-mismatch` only for diagnosis. It warns and marks affected clips with `MISMATCH`.
+
+Wait for `CP2 CLIPS DONE`. On the receiving machine retrieve the private archive and compare its SHA-256 with the final line.
+
+```bash
+scp -P "$POD_PORT" "root@$POD_HOST:/workspace/crashhunter_cp2_clips.tar.gz" .
+sha256sum crashhunter_cp2_clips.tar.gz
+mkdir -p clips/cp2
+tar -xzf crashhunter_cp2_clips.tar.gz -C clips/cp2
+```
+
+The archive contains `<scenario_id>_seed<seed>.mp4` files and `clips.json` with the renderer revision, frame counts, collision details, check status and per-file hashes. The launcher leaves the pod running.
+
+For a fresh pod inject the same credential secret as in Launch and upload. Upload the source, original CP2 archive and matching BC checkpoint to `/workspace`, create the checkout directory and unpack the source there. Run `RENDER_SOURCE=womd GIT_COMMIT='<renderer-sha>' bash scripts/pod_render_cp2.sh`. This also happens automatically when the local validation index is missing. The archive's index alone cannot supply scenes. The loader probes first records to locate manifest shard boundaries, then streams the selected validation shards.
+
 ## Retrieval and termination
 
 Wait for `CP2 DONE`. The launcher leaves the pod running because removing it destroys the local archive. Billing continues. On the receiving machine run

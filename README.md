@@ -105,6 +105,8 @@ Run the fixture sanity check with `JAX_PLATFORMS=cpu .venv/bin/python scripts/tr
 
 Follow the [CP2 runbook](docs/cp2_pod_runbook.md) to upload the CP1 BC checkpoint and launch `bash scripts/pod_run_cp2.sh`. The default target uses CP1 features, waypoint prediction, tracking and bicycle dynamics at every frame. Set `CP2_EGO=idm` for the secondary StateDynamics target.
 
+Before terminating the pod, [render and retrieve side-by-side CP2 clips](docs/cp2_pod_runbook.md#clips).
+
 CP2 verifies the committed CP1 manifests and filters the selected vehicle once per scenario at frame 10. The logged ego must be valid. The selected valid non-SDC vehicle must be within 30 m, valid through frame 90 and moving at least 1 m/s at frame 10 or on average over frames 11–90. Each split index records qualifying counts and the first rejection reason. The compressed cache retains every CP1 object, frame and map point.
 
 Tune two learning rates on training candidates, reserving a fixed 5% for collision rate minus realism-penalty rate. Retrain from scratch on all training candidates. Compare deterministic attacks with log replay on the same qualifying validation scenes. The archive contains paired results, checkpoints and a mining bank of collisions unique to the trained condition. The pod remains up for retrieval. Verify the downloaded checksum before manual termination.
