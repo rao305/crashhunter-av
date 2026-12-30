@@ -2,34 +2,33 @@
 
 import argparse
 import hashlib
-import subprocess
+import time
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
 import jax
+from waymax import datatypes
 
 from crashhunter.config import CP1PlannerConfig
 from crashhunter.data.manifests import DATASET, ensure_gcs, load_manifest
 from crashhunter.data.womd import batches, scenes
 from crashhunter.env.rollout import rollout
 from crashhunter.eval.bootstrap import bootstrap_ci
-from crashhunter.eval.metrics import baseline_metrics, write_metrics_json
+from crashhunter.eval.metrics import (
+    CATEGORIES,
+    baseline_metrics,
+    scenario_record,
+    write_metrics_json,
+)
 from crashhunter.planners import bc
-from crashhunter.planners.idm import ego_action
+from crashhunter.planners.idm import make_idm_planner
 from crashhunter.utils.gcp_credentials import cleanup_credentials, setup_credentials
+from crashhunter.utils.revision import git_sha
 
 CHECKPOINT = Path("checkpoints/cp1.msgpack")
 OUTPUT = Path("results/cp1_baselines.json")
 VALIDATION = Path("manifests/validation.json")
-
-
-def git_sha():
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
-        ).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
 
 
 def summarize(rows):
@@ -43,18 +42,26 @@ def summarize(rows):
         else:
             entry.update(rate=mean, count=sum(values))
         result[metric] = entry
+    categories = {}
+    for category in CATEGORIES:
+        flags = [r.get("collision_detail", {}).get("category") == category for r in rows]
+        rate, low, high = bootstrap_ci(flags)
+        categories[category] = dict(n=len(rows), count=sum(flags), rate=rate, ci95=[low, high])
+    result["collision_categories"] = categories
     return result
 
 
 def evaluate(iterator, checkpoint, output, manifest_sha, cfg):
+    clock = time.perf_counter()
+    ego_action = make_idm_planner(**asdict(cfg.idm))
     started = datetime.now(UTC)
     policy = bc.planner(bc.load(checkpoint))
     horizon = cfg.data.horizon
 
     def run(state):
         start = state.timestep + 1
-        replay = state.replace(
-            sim_trajectory=state.log_trajectory, timestep=state.timestep + horizon
+        replay = jax.lax.fori_loop(
+            0, horizon, lambda _, s: datatypes.update_state_by_log(s, 1), state
         )
         return dict(
             log_replay=baseline_metrics(replay, start),
@@ -65,22 +72,38 @@ def evaluate(iterator, checkpoint, output, manifest_sha, cfg):
     simulate = jax.jit(jax.vmap(run))
     rows = {name: [] for name in ("log_replay", "idm", "bc")}
     for ids, states in batches(iterator, cfg.scene_batch):
+        initial = jax.device_get(states.timestep)
+        if (initial + horizon >= states.log_trajectory.num_timesteps).any():
+            raise ValueError("Incomplete rollout: horizon exceeds log")
         results = jax.device_get(simulate(states))
         for name, metrics in results.items():
             for i, key in enumerate(ids):
-                rows[name].append(
-                    dict(scenario_id=key, **{k: v[i].item() for k, v in metrics.items()})
-                )
+                row = scenario_record(metrics, i)
+                if (
+                    row["steps_executed"] != horizon
+                    or row["final_timestep"] != int(initial[i]) + horizon
+                ):
+                    raise ValueError(f"Incomplete rollout {name} {key}")
+                rows[name].append(dict(scenario_id=key, **row))
     n = len(rows["bc"])
     if n != cfg.data.num_val_scenarios:
         raise ValueError("Unexpected validation count")
     summary = {name: summarize(records) for name, records in rows.items()}
+    elapsed = time.perf_counter() - clock
     meta = dict(
+        eval_wall_seconds=elapsed,
+        steps_per_second=n * horizon * len(rows) / elapsed,
         dataset=DATASET,
         split=cfg.data.val_split,
         manifest_sha256=manifest_sha,
         N=n,
-        configs=dict(bc=cfg.to_dict(), idm=dict(desired_vel=10, lookahead_m=10), log_replay={}),
+        configs=dict(
+            bc=cfg.to_dict(),
+            idm=dict(
+                **asdict(cfg.idm), dynamics="StateDynamics", lookahead_from_current_position=False
+            ),
+            log_replay={},
+        ),
         checkpoint_sha256=hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest(),
         git_commit=git_sha(),
         started=started.isoformat(),

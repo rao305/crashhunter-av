@@ -82,7 +82,8 @@ def test_local_pipeline(tmp_path):
     bc.build_cache(records, cache, cfg)
     bc.train(cache, checkpoint, cfg)
     history = json.loads(checkpoint.with_suffix(".losses.json").read_text())
-    assert len(history) == 1 and np.isfinite([history[0]["train_mse"], history[0]["val_mse"]]).all()
+    assert [r["lr"] for r in history["runs"]] == [1e-4, 3e-4]
+    assert history["selected"]["val_mse"] == min(r["epochs"][0]["val_mse"] for r in history["runs"])
     out = tmp_path / "results.json"
     evaluate(
         scenes("validation", val, data),
@@ -97,3 +98,127 @@ def test_local_pipeline(tmp_path):
         for metric in ("collision", "offroad", "progress"):
             summary = result["planners"][planner][metric]
             assert summary["n"] == 1 and len(summary["ci95"]) == 2
+
+
+def turning_scene(curvature=0.025, gap=30, stop=False):
+    """Independent 10 Hz bicycle log and a slow or temporarily stopped leader."""
+    import jax.numpy as jnp
+    from waymax import datatypes
+
+    state = make_scene("straight")
+    tr = state.log_trajectory
+    yaw = jnp.arange(91) * curvature
+    direction = jnp.stack([jnp.cos(yaw), jnp.sin(yaw)], axis=1)
+    xy = jnp.cumsum(direction, axis=0) - direction
+    index = 10 + gap
+    velocity = 0.0 if stop else 2.0
+
+    def tracks(field, values, lead):
+        return field.at[0].set(values).at[1].set(lead)
+
+    log = tr.replace(
+        x=tracks(tr.x, xy[:, 0], xy[index, 0]),
+        y=tracks(tr.y, xy[:, 1], xy[index, 1]),
+        yaw=tracks(tr.yaw, yaw, yaw[index]),
+        vel_x=tracks(tr.vel_x, 10 * direction[:, 0], velocity * direction[index, 0]),
+        vel_y=tracks(tr.vel_y, 10 * direction[:, 1], velocity * direction[index, 1]),
+        valid=tr.valid.at[2].set(False).at[1, 50:].set(not stop),
+    )
+    return datatypes.update_state_by_log(
+        state.replace(
+            timestep=jnp.array(-1),
+            sdc_paths=None,
+            log_trajectory=log,
+            sim_trajectory=datatypes.fill_invalid_trajectory(log),
+        ),
+        11,
+    )
+
+
+def test_leader_and_turn():
+    from crashhunter.env.rollout import rollout
+
+    for curvature in (0.0, 0.025):
+        state = turning_scene(curvature)
+        assert rollout(state, 1).sim_trajectory.speed[0, 11] < 10
+    state = turning_scene(gap=9, stop=True)
+    tr = rollout(state, 80).sim_trajectory
+    assert tr.speed[0, 49] < 0.1 and tr.speed[0, 85] > 4
+    # Nearest point on each logged segment.
+    xy = np.asarray(state.log_trajectory.xy[0])
+    delta = np.diff(xy, axis=0)
+    diff = np.asarray(tr.xy[0])[:, None] - xy[:-1]
+    u = np.clip((diff * delta).sum(-1) / (delta**2).sum(-1), 0, 1)
+    error = np.linalg.norm(diff - u[..., None] * delta, axis=-1).min(axis=1)
+    assert error.max() < 0.5
+
+
+def test_teacher_tfrecord(tmp_path):
+    import jax.numpy as jnp
+    from waymax import datatypes
+
+    from crashhunter.env.rollout import rollout
+    from crashhunter.features import SCALE, examples
+
+    prefix = tmp_path / "turn"
+    with tf.io.TFRecordWriter(f"{prefix}-00000-of-00001") as writer:
+        writer.write(serialize(turning_scene(), "turn"))
+    data = DataConfig(training_path=f"{prefix}@1", num_train_scenarios=1, max_num_objects=3)
+    manifest = tmp_path / "subset.json"
+    generate_manifest(manifest, "training", data)
+    _, state = next(scenes("training", manifest, data))
+    _, targets, ok = jax.jit(examples, static_argnums=1)(state, 80)
+    assert ok.all()
+    commands = targets * SCALE
+    np.testing.assert_allclose(commands[:, 1], 0.025, atol=1e-5)
+
+    def teacher(s):
+        mask = s.object_metadata.is_sdc[:, None]
+        return datatypes.Action(data=jnp.where(mask, commands[s.timestep - 10], 0), valid=mask)
+
+    tr = rollout(state, 80, teacher).sim_trajectory
+    log = state.log_trajectory
+    assert np.linalg.norm(tr.xy[0] - log.xy[0], axis=-1).max() < 0.2
+    np.testing.assert_allclose(tr.yaw[0], log.yaw[0], atol=0.02)
+
+
+def test_old_idm_conversion_loses_turn():
+    import jax.numpy as jnp
+    from waymax import agents
+
+    from crashhunter.features import MODEL
+
+    state = turning_scene()
+    tr = state.current_sim_trajectory
+    target = agents.IDMRoutePolicy(desired_vel=10.0).update_trajectory(state)
+    assert target.yaw[0, 0] > tr.yaw[0, 0] + 0.02
+    next_frame = tr.replace(
+        yaw=target.yaw, vel_x=target.vel_x, vel_y=target.vel_y, x=target.x, y=target.y
+    )
+    pair = jax.tree.map(lambda x, y: jnp.concatenate([x, y], axis=-1), tr, next_frame)
+    action = MODEL.inverse(pair, state.object_metadata, 0)
+    assert abs(action.data[0, 1]) < 1e-5
+
+
+def test_fast_ego_with_logged_follower():
+    import jax.numpy as jnp
+    from waymax import datatypes
+
+    from crashhunter.env.rollout import rollout
+    from crashhunter.eval.metrics import baseline_metrics
+    from crashhunter.planners.idm import make_idm_planner
+
+    scene = make_scene("straight")
+    tr = scene.log_trajectory
+    x = 2 * tr.x[0]
+    log = tr.replace(
+        x=tr.x.at[0].set(x).at[1].set(x - 12),
+        vel_x=tr.vel_x.at[:2].set(20),
+        valid=tr.valid.at[2].set(False),
+    )
+    state = datatypes.update_state_by_log(
+        scene.replace(log_trajectory=log, timestep=jnp.array(-1)), 11
+    )
+    slow = rollout(state, 30, make_idm_planner(desired_vel=10))
+    assert baseline_metrics(slow, 11)["collision"]
+    assert not baseline_metrics(rollout(state, 30), 11)["collision"]

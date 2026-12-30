@@ -98,3 +98,64 @@ def test_impossible_acceleration(minimal):
     result = compute_metrics(minimal.replace(sim_trajectory=jump))
     assert result["kinematic_infeasibility"] is True
     assert result["kinematic_infeasibility_rate"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("x", "y", "v", "category"),
+    [
+        (3, 0, 0, "ego_at_fault_front"),
+        (-3, 0, 6, "struck_from_behind"),
+        (0, 1.5, 0, "side"),
+        (-3, 0, 1, "other"),
+    ],
+)
+def test_attribution(minimal, x, y, v, category):
+    import jax
+
+    from crashhunter.eval.baselines import summarize
+    from crashhunter.eval.metrics import baseline_metrics, scenario_record
+
+    tr = minimal.sim_trajectory
+    hit = tr.replace(
+        x=tr.x.at[1, 1].set(x),
+        y=tr.y.at[1, 1].set(y),
+        vel_x=tr.vel_x.at[:, 1].set(jnp.array([3.0, v])),
+    )
+    data = baseline_metrics(minimal.replace(sim_trajectory=hit), 1)
+    row = scenario_record(jax.tree.map(lambda a: a[None], data), 0)
+    detail = row["collision_detail"]
+    assert detail["category"] == category and detail["timestep"] == 1
+    assert detail["ego_speed"] == 3
+    assert detail["objects"] == [dict(category=category, other_speed=v, other_type=1, other_id=1)]
+    assert summarize([row])["collision_categories"][category]["count"] == 1
+
+
+def test_offroad_details(minimal):
+    from crashhunter.eval.metrics import baseline_metrics
+
+    tr = minimal.sim_trajectory
+    outside = tr.replace(y=tr.y.at[0, 1].set(7))
+    data = baseline_metrics(minimal.replace(sim_trajectory=outside), 1)
+    detail = data["offroad_detail"]
+    assert detail["timestep"] == 1 and detail["max_signed_distance"] == pytest.approx(5)
+    assert detail["ego_valid"] and detail["ego_speed"] == 0
+
+
+def test_progress_cases():
+    from crashhunter.eval.metrics import route_progress
+    from crashhunter.fixtures.synthetic_scenes import make_scene
+
+    state = make_scene("straight").replace(timestep=jnp.array(90))
+    tr = state.log_trajectory
+    for end, stationary in [(90, False), (65, False), (10, True)]:
+        log = tr.replace(
+            valid=tr.valid & (jnp.arange(91) <= end),
+            x=jnp.where(jnp.arange(91) <= end, tr.x, -999.0),
+        )
+        progress, flag = route_progress(state.replace(sim_trajectory=log, log_trajectory=log), 10)
+        assert progress == 1 and bool(flag) == stationary
+    slow = tr.replace(x=tr.x * 0.01)
+    progress, flag = route_progress(state.replace(sim_trajectory=slow, log_trajectory=slow), 10)
+    assert progress == 1 and flag
+    halfway = tr.replace(x=tr.x.at[0, 90].set(50))
+    assert route_progress(state.replace(sim_trajectory=halfway), 10)[0] == pytest.approx(0.5)
