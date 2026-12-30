@@ -99,7 +99,9 @@ Fault requires overlapping ego and adversary boxes. A trailing adversary is at f
 
 The Gaussian actor starts with a neutral mean and learns both longitudinal and lateral acceleration. It holds normalized commands for a configurable decision interval. Each frame converts lateral acceleration to curvature at the current speed and applies the environment’s physical limits. A small shaping reward tracks changes in proximity to front bumper contact in the ego frame. Moving away reverses that reward. The fixture sanity check samples distinct jittered scenes from a local pool at each rollout reset. It compares the learned mean policy with its initialization and log replay on held-out fixtures.
 
-Run the fixture sanity check with `JAX_PLATFORMS=cpu .venv/bin/python scripts/train_adversary.py --scene straight`. Use `--help` for budget and seed options. The default prints diagnostics only. Add `--save` to keep parameters and a local summary under `runs/cp2/`. These files are for testing only.
+The `passing` fixture starts the adjacent car 1 m behind at reset, traveling at 19 m/s against the ego’s 2 m/s before jitter. Five seconds allow it to pass, merge with a gap and brake. The fixture IDM accelerates toward 15 m/s and reacts late by design (1 m lookahead, zero target spacing and time headway, 20 m/s² comfortable deceleration). This makes a rear impact possible after the passing car establishes a lead. The original `straight` scene favors a short-gap merge that the fault rule penalizes.
+
+Run the fixture sanity check with `JAX_PLATFORMS=cpu .venv/bin/python scripts/train_adversary.py --scene passing`. Use `--help` for budget and seed options. The default prints diagnostics only. Add `--save` to keep parameters and a local summary under `runs/cp2/`. These files are for testing only.
 
 ### GPU pod run
 

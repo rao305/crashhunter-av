@@ -48,6 +48,7 @@ Planning estimates in seconds for a roughly 3.5 hour allocation follow. Actual c
 | Credentials, manifests, BC verification | 15 + 10 + 10 |
 | Optional BC rebuild | 1200 extra |
 | Scene cache | 1800 |
+| Validation calibration | 60 |
 | Tuning | 2 × 1500 plus scoring |
 | Training | 5400 |
 | Evaluation, mining, packing | 600 + 30 + 30 |
@@ -120,3 +121,11 @@ export EXPECTED_SHA256='<downloaded-sha256>'
 bash scripts/pod_finish.sh
 CONFIRM_TERMINATE=1 bash scripts/pod_finish.sh
 ```
+
+## CP2 metric updates
+
+After cache construction the launcher runs `.venv/bin/python -m crashhunter.pipelines.cp2 calibrate` and packs `outputs/cp2_kinematics.json`. For a standalone retry use `.venv/bin/python scripts/calibrate_kinematics.py --cache "$CP2_CACHE/validation"`. Check p50, p90, p99 and p99.9 of absolute motion signals on contiguous valid selected-adversary samples from frame 10 at speeds ≥2 m/s. Review p99 before setting config thresholds for the next run. Calibration never silently changes the policy objective.
+
+Read `not_at_fault_collision` first. Its category rates use the full candidate denominator. Fault requires pair overlap and a rear impact, dominant lateral intrusion or recent short-gap cut-in. The provisional limits for acceleration, jerk, lateral acceleration and curvature are 8 m/s², 20 m/s³, 8 m/s² and 0.3/m. Require three consecutive excesses of one signal. Gate turning metrics below 2 m/s. Applied-control violations and acceleration above 32 m/s² flag immediately.
+
+Drift means `max_path_deviation_m` exceeds the configured 4 m threshold. Reward charges the excess each step. Inspect `max_time_divergence_m` and `time_divergence_over_20m` separately for timing changes. These are diagnostic only. See [the archived run analysis](cp2_results.md) for old definitions and offline limitations.
