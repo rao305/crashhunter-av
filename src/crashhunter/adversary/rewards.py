@@ -1,8 +1,9 @@
 """Boolean events and excess drift are weighted once per simulation step."""
 
+import jax
 import jax.numpy as jnp
-from waymax import metrics
 from waymax.metrics.comfort import KinematicsInfeasibilityMetric
+from waymax.metrics.roadgraph import is_offroad
 from waymax.utils import geometry
 
 from crashhunter.adversary.selection import local
@@ -12,13 +13,17 @@ DEFAULT_CONFIG = CP2AdversaryConfig()
 
 
 def ego_collision(state):
-    result = metrics.OverlapMetric().compute(state)
-    return (state.object_metadata.is_sdc & result.valid & (result.value > 0)).any()
+    f = state.current_sim_trajectory
+    mask = state.object_metadata.is_sdc
+    e = jnp.argmax(mask)
+    boxes = f.stack_fields(["x", "y", "length", "width", "yaw"])[:, 0]
+    hits = geometry.has_overlap(boxes, jnp.broadcast_to(boxes[e], boxes.shape))
+    return (hits & ~mask & f.valid[:, 0] & f.valid[e, 0]).any()
 
 
 def offroad(state, index):
-    result = metrics.OffroadMetric().compute(state)
-    return result.valid[index] & (result.value[index] > 0)
+    frame = jax.tree.map(lambda x: x[index][None], state.current_sim_trajectory)
+    return is_offroad(frame, state.roadgraph_points)[0]
 
 
 def kinematic_infeasible(state, index):

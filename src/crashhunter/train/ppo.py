@@ -1,4 +1,4 @@
-"""Episodic PPO for local fixture checks. Step budgets count simulator frames."""
+"""Episodic PPO for cached scenes and fixture checks. Step budgets count simulator frames."""
 
 import math
 from dataclasses import replace
@@ -50,7 +50,9 @@ def log_prob(z, mean, ls):
     return (-0.5 * ((z - mean) * jnp.exp(-ls)) ** 2 - ls - 0.5 * math.log(2 * math.pi)).sum(-1)
 
 
-def episode(params, scene, key, c, length, replay=False, deterministic=False):
+def episode(
+    params, scene, key, c, length, replay=False, deterministic=False, planner=None, trace=False
+):
     s, o = env.reset(scene, c)
 
     started_behind = o[0] > 0
@@ -65,9 +67,12 @@ def episode(params, scene, key, c, length, replay=False, deterministic=False):
         def frame(carry, _):
             s, o, done = carry
             action = None if replay else controls(z, o[6])
-            ns, no, r, d, info = env.step(s, action, c, replay=replay)
+            ns, no, r, d, info = env.step(s, action, c, replay=replay, planner=planner)
             realism = (
-                info["kinematic_infeasible"] | info["adversary_offroad"] | (info["log_drift"] > 0)
+                info["adversary_at_fault"]
+                | info["kinematic_infeasible"]
+                | info["adversary_offroad"]
+                | (info["log_drift"] > 0)
             )
             # Rotate the relative position back to ego axes for the fixture diagnostic.
             ahead = -(no[3] * no[0] + no[2] * no[1])
@@ -82,11 +87,16 @@ def episode(params, scene, key, c, length, replay=False, deterministic=False):
             events = jnp.array([info["ego_collision"], info["adversary_at_fault"], realism, cut_in])
             # Ignore padding after a terminal event, including partial action repeats.
             next_state = jax.tree.map(lambda old, new: jnp.where(done, old, new), (s, o), (ns, no))
-            return (*next_state, done | d), (jnp.where(done, 0.0, r), events & ~done)
+            detail = None
+            if trace:
+                detail = dict(
+                    **info, active=~done, actions=None if replay else env.clip_action(action, o[6])
+                )
+            return (*next_state, done | d), (jnp.where(done, 0.0, r), events & ~done, detail)
 
-        nxt, (r, events) = jax.lax.scan(frame, carry, None, length=c.decision_interval)
+        nxt, (r, events, detail) = jax.lax.scan(frame, carry, None, length=c.decision_interval)
         if replay:
-            return nxt, (None, events.any(0))
+            return nxt, (None, events.any(0), detail)
         sample = dict(
             obs=o,
             z=z,
@@ -96,13 +106,15 @@ def episode(params, scene, key, c, length, replay=False, deterministic=False):
             done=nxt[2],
             mask=~done,
         )
-        return nxt, (sample, events.any(0))
+        return nxt, (sample, events.any(0), detail)
 
-    _, (data, events) = jax.lax.scan(
+    (final, _, _), (data, events, detail) = jax.lax.scan(
         decision,
         (s, o, jnp.array(False)),
         jax.random.split(key, math.ceil(length / c.decision_interval)),
     )
+    if trace:
+        return final, jax.tree.map(lambda x: x.reshape((-1, *x.shape[2:]))[:length], detail)
     return data, events.any(0)
 
 
@@ -130,40 +142,51 @@ def loss(params, b, c):
     return jnp.where(b["mask"], objective, 0).sum() / jnp.maximum(1, b["mask"].sum())
 
 
-@partial(jax.jit, static_argnames=("c",))
-def optimize(params, pool, key, c):
-    state = TrainState.create(
+def optimizer(params, c):
+    return TrainState.create(
         apply_fn=model.apply,
         params=params,
         tx=optax.chain(optax.clip_by_global_norm(1.0), optax.adam(c.lr)),
     )
 
+
+@partial(jax.jit, static_argnames=("c", "planner"))
+def iteration(state, scenes, roll, learn, c, planner=None):
+    data, events = jax.vmap(
+        lambda s, k: episode(state.params, s, k, c, c.rollout_length, planner=planner),
+        out_axes=(1, 0),
+    )(scenes, jax.random.split(roll, c.num_envs))
+    batch = jax.tree.map(lambda x: x.reshape((-1, *x.shape[2:])), advantages(data, c))
+    n = batch["mask"].size
+
+    def minibatch(state, idx):
+        b = jax.tree.map(lambda x: x[idx], batch)
+        objective, g = jax.value_and_grad(loss)(state.params, b, c)
+        return state.apply_gradients(grads=g), objective
+
+    def epoch(state, k):
+        idx = jax.random.permutation(k, n).reshape(math.gcd(n, c.minibatches), -1)
+        return jax.lax.scan(minibatch, state, idx)
+
+    state, losses = jax.lax.scan(epoch, state, jax.random.split(learn, c.epochs))
+    return state, dict(
+        loss=losses.mean(),
+        reward=data["reward"].sum(0).mean(),
+        collision=events[:, 0].mean(),
+        fault=events[:, 1].mean(),
+        realism_penalty=events[:, 2].mean(),
+    )
+
+
+@partial(jax.jit, static_argnames=("c", "planner"))
+def optimize(params, pool, key, c, planner=None):
+    state = optimizer(params, c)
+
     def update(state, key):
         sample, roll, learn = jax.random.split(key, 3)
         ids = jax.random.permutation(sample, pool.shape[0])[: c.num_envs]
         scenes = jax.tree.map(lambda x: x[ids], pool)
-        data, events = jax.vmap(
-            lambda s, k: episode(state.params, s, k, c, c.rollout_length), out_axes=(1, 0)
-        )(scenes, jax.random.split(roll, c.num_envs))
-        batch = jax.tree.map(lambda x: x.reshape((-1, *x.shape[2:])), advantages(data, c))
-        n = batch["mask"].size
-
-        def minibatch(state, idx):
-            b = jax.tree.map(lambda x: x[idx], batch)
-            objective, g = jax.value_and_grad(loss)(state.params, b, c)
-            return state.apply_gradients(grads=g), objective
-
-        def epoch(state, k):
-            idx = jax.random.permutation(k, n).reshape(math.gcd(n, c.minibatches), -1)
-            return jax.lax.scan(minibatch, state, idx)
-
-        state, losses = jax.lax.scan(epoch, state, jax.random.split(learn, c.epochs))
-        return state, dict(
-            loss=losses.mean(),
-            reward=data["reward"].sum(0).mean(),
-            collision=events[:, 0].mean(),
-            fault=events[:, 1].mean(),
-        )
+        return iteration(state, scenes, roll, learn, c, planner)
 
     iterations = math.ceil(c.total_steps / (c.num_envs * c.rollout_length))
     state, history = jax.lax.scan(update, state, jax.random.split(key, iterations))
@@ -176,7 +199,7 @@ def initialize(seed):
     return model.init(init, jnp.zeros(len(env.OBS_SCALE)))
 
 
-def train(config, scene_name, seed):
+def train(config, scene_name, seed, planner=None):
     """Train on a resampled fixture pool. Each rollout starts fresh.
 
     Gamma and GAE lambda apply per policy decision. Batches include terminal
@@ -191,15 +214,15 @@ def train(config, scene_name, seed):
         )
     )
     _, key = jax.random.split(jax.random.key(seed))
-    return optimize(initialize(seed), pool, key, c)
+    return optimize(initialize(seed), pool, key, c, planner)
 
 
-@partial(jax.jit, static_argnames=("deterministic", "replay", "config"))
-def _evaluate(params, scenes, deterministic, replay, config, key):
+@partial(jax.jit, static_argnames=("deterministic", "replay", "config", "planner"))
+def _evaluate(params, scenes, deterministic, replay, config, key, planner):
     length = config.horizon or scenes.log_trajectory.num_timesteps - 1
-    events = jax.vmap(lambda s, k: episode(params, s, k, config, length, replay, deterministic)[1])(
-        scenes, jax.random.split(key, scenes.shape[0])
-    )
+    events = jax.vmap(
+        lambda s, k: episode(params, s, k, config, length, replay, deterministic, planner)[1]
+    )(scenes, jax.random.split(key, scenes.shape[0]))
     return dict(
         ego_collision=events[:, 0],
         adversary_at_fault=events[:, 1],
@@ -208,11 +231,11 @@ def _evaluate(params, scenes, deterministic, replay, config, key):
     )
 
 
-def evaluate(params, scenes, deterministic=True, *, config=DEFAULT_CONFIG, seed=0):
+def evaluate(params, scenes, deterministic=True, *, config=DEFAULT_CONFIG, seed=0, planner=None):
     """Return boolean arrays, one entry per scene in a Waymax batch."""
     replay = isinstance(params, str)
     if replay:
         if params != "replay":
             raise ValueError("Expected parameters or replay")
         params = None
-    return _evaluate(params, scenes, deterministic, replay, config, jax.random.key(seed))
+    return _evaluate(params, scenes, deterministic, replay, config, jax.random.key(seed), planner)

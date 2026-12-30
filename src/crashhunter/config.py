@@ -135,3 +135,13 @@ def fixture_sanity_config():
         jitter=0.15,
         entropy_coef=0.003,
     )
+
+
+def cp2_real_config():
+    return CP2AdversaryConfig(
+        num_envs=256,
+        horizon=80,
+        rollout_length=80,
+        jitter=0,
+        tuning=TuningConfig(search_space="Learning rates 0.0003 and 0.0001"),
+    )
