@@ -88,13 +88,37 @@ def test_bc(tmp_path):
     path = tmp_path / "bc.msgpack"
     bc.save(path, state.params)
     loaded = bc.load(path)
-    jax.tree.map(np.testing.assert_array_equal, state.params, loaded)
+    jax.tree.map(np.testing.assert_array_equal, state.params, loaded["params"])
+    np.testing.assert_array_equal(loaded["scale"], SCALE)
     final = rollout(scene, 3, bc.planner(loaded))
     assert np.isfinite(final.sim_trajectory.xy).all()
     bc.train(tmp_path, path, CFG)
     out = tmp_path / "eval.json"
     evaluate(iter(scenes), path, out, "test", CFG)
+    with pytest.raises(ValueError, match="Incomplete rollout"):
+        evaluate([("short", scene.replace(timestep=jnp.array(89)))], path, out, "test", CFG)
     result = json.loads(out.read_text())
     assert result["meta"]["N"] == 1
     assert set(result["planners"]) == {"log_replay", "bc", "idm"}
     assert result["scenarios"]["bc"][0]["scenario_id"] == "example"
+    for rows in result["scenarios"].values():
+        row = rows[0]
+        assert row["steps_executed"] == row["valid_ego_steps"] == 3
+        assert row["final_timestep"] == 13
+    assert result["meta"]["eval_wall_seconds"] > 0
+    assert result["meta"]["steps_per_second"] == pytest.approx(
+        9 / result["meta"]["eval_wall_seconds"]
+    )
+
+
+def test_low_speed_target():
+    from crashhunter.features import MODEL
+
+    state = make_scene("straight")
+    tr = state.log_trajectory
+    log = tr.replace(vel_x=tr.vel_x.at[0, 10:12].set(0.5), yaw=tr.yaw.at[0, 11].set(0.1))
+    a, ok = expert(state.replace(log_trajectory=log), 10)
+    assert not ok and a[1] == 0
+    noisy = log.replace(vel_x=log.vel_x.at[0, 10:12].set(0.7), vel_y=log.vel_y.at[0, 11].set(0.1))
+    a, ok = expert(state.replace(log_trajectory=noisy), 10)
+    assert not ok and (a * SCALE)[1] == pytest.approx(MODEL.action_spec().maximum[1])

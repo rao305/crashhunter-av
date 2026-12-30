@@ -2,10 +2,11 @@
 
 import jax
 import jax.numpy as jnp
+from waymax import dynamics
 
-from crashhunter.planners.idm import MODEL
+MODEL = dynamics.InvertibleBicycleModel()
 
-SCALE = MODEL.action_spec().maximum
+SCALE = jnp.array([2.0, 0.03])
 WIDTH = 10 * 9 + 16 * 9 + 128 * 6 + 16 * 2
 
 
@@ -90,7 +91,9 @@ def features(state):
 def expert(state, t):
     a = MODEL.inverse(state.log_trajectory, state.object_metadata, t)
     ego = jnp.argmax(state.object_metadata.is_sdc)
-    return a.data[ego] / SCALE, a.valid[ego, 0]
+    speed = state.log_trajectory.speed[ego]
+    moving = (speed[t] >= 1.0) & (speed[t + 1] >= 1.0)
+    return a.data[ego] / SCALE, a.valid[ego, 0] & moving
 
 
 def examples(state, horizon):

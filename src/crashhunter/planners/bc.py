@@ -23,13 +23,13 @@ class Policy(nn.Module):
     def __call__(self, x):
         for size in self.sizes:
             x = nn.gelu(nn.LayerNorm()(nn.Dense(size)(x)))
-        return jnp.tanh(nn.Dense(2, kernel_init=nn.initializers.normal(0.001))(x))
+        return nn.Dense(2, kernel_init=nn.initializers.normal(0.001))(x)
 
 
-def initialize(cfg, steps):
+def initialize(cfg, steps, lr=None):
     model = Policy(cfg.hidden_sizes)
     params = model.init(jax.random.key(cfg.seed), jnp.zeros(WIDTH))["params"]
-    schedule = optax.cosine_decay_schedule(cfg.lr, steps)
+    schedule = optax.cosine_decay_schedule(cfg.learning_rates[0] if lr is None else lr, steps)
     return TrainState.create(apply_fn=model.apply, params=params, tx=optax.adamw(schedule))
 
 
@@ -46,14 +46,15 @@ def train_step(state, x, y):
 def save(path, params):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(serialization.to_bytes(params))
+    path.write_bytes(serialization.to_bytes(dict(params=params, scale=SCALE)))
 
 
 def load(path):
     return serialization.msgpack_restore(Path(path).read_bytes())
 
 
-def planner(params):
+def planner(checkpoint):
+    params = checkpoint["params"]
     model = Policy(
         tuple(
             params[f"Dense_{i}"]["bias"].size
@@ -62,7 +63,7 @@ def planner(params):
     )
 
     def act(state):
-        command = model.apply({"params": params}, features(state)) * SCALE
+        command = model.apply({"params": params}, features(state)) * checkpoint["scale"]
         mask = state.object_metadata.is_sdc[:, None]
         return datatypes.Action(data=jnp.where(mask, command, 0), valid=mask)
 
@@ -108,10 +109,27 @@ def train(directory, checkpoint, cfg):
 
     val = read(indices[:held_out])
     data = read(indices[held_out:])
-    size = cfg.batch_size
-    state = initialize(cfg, cfg.bc_epochs * ((len(data) + size - 1) // size))
-    history = []
     best = float("inf")
+    report = dict(runs=[])
+    for lr in cfg.learning_rates:
+        print(f"Learning rate {lr}", flush=True)
+        history = []
+        report["runs"].append(dict(lr=lr, epochs=history))
+        for record, params in _epochs(data, val, cfg, lr):
+            history.append(record)
+            if record["val_mse"] < best:
+                save(checkpoint, params)
+                best = record["val_mse"]
+                report["selected"] = dict(lr=lr, **record)
+            Path(checkpoint).with_suffix(".losses.json").write_text(
+                json.dumps(report, indent=2) + "\n"
+            )
+
+
+def _epochs(data, val, cfg, lr):
+    rng = np.random.default_rng(cfg.seed)
+    size = cfg.batch_size
+    state = initialize(cfg, cfg.bc_epochs * ((len(data) + size - 1) // size), lr)
     for epoch in range(cfg.bc_epochs):
         order = rng.permutation(len(data))
         train_sum = val_sum = 0.0
@@ -127,10 +145,4 @@ def train(directory, checkpoint, cfg):
         if not np.isfinite([train_mse, val_mse]).all():
             raise ValueError("Non-finite BC loss")
         print(f"Epoch {epoch + 1} train MSE {train_mse:.6g} val MSE {val_mse:.6g}", flush=True)
-        if val_mse < best:
-            save(checkpoint, state.params)
-            best = val_mse
-        history.append(dict(epoch=epoch + 1, train_mse=train_mse, val_mse=val_mse))
-        Path(checkpoint).with_suffix(".losses.json").write_text(
-            json.dumps(history, indent=2) + "\n"
-        )
+        yield dict(epoch=epoch + 1, train_mse=train_mse, val_mse=val_mse), state.params
