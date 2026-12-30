@@ -6,6 +6,7 @@ from dataclasses import asdict
 import jax
 import jax.numpy as jnp
 import numpy as np
+from scipy.stats import binomtest
 
 from crashhunter.adversary import cache, rewards
 from crashhunter.env.rollout import rollout
@@ -13,16 +14,36 @@ from crashhunter.eval import adversary, baselines, metrics
 from crashhunter.eval.bootstrap import bootstrap_ci
 
 
-def split(entries, bank_ids):
+def split(entries, bank_ids, holdout=frozenset()):
     ids = [e["scenario_id"] for e in entries]
-    if len(set(ids)) != len(ids) or not bank_ids <= {
-        e["scenario_id"] for e in entries if e["candidate"]
-    }:
+    if (
+        len(set(ids)) != len(ids)
+        or bank_ids & holdout
+        or not (bank_ids | holdout) <= {e["scenario_id"] for e in entries if e["candidate"]}
+    ):
         raise ValueError("Invalid validation/bank IDs")
-    return {
-        key: [i for i, name in enumerate(ids) if (name in bank_ids) == seen]
-        for key, seen in (("held_out", False), ("seen_bank", True))
-    }
+    groups = dict(held_out=[], seen_bank=[])
+    if holdout:
+        groups["held_out_bank"] = []
+    for i, name in enumerate(ids):
+        if name in holdout:
+            groups["held_out_bank"].append(i)
+        elif name in bank_ids:
+            groups["seen_bank"].append(i)
+        else:
+            groups["held_out"].append(i)
+    return groups
+
+
+def discordance(bc, robust):
+    bc_only = int((bc > robust).sum())
+    robust_only = int((robust > bc).sum())
+    n = bc_only + robust_only
+    return dict(
+        bc_only=bc_only,
+        robust_only=robust_only,
+        mcnemar_p=binomtest(bc_only, n).pvalue if n else 1.0,
+    )
 
 
 def estimate(x, c):
@@ -94,7 +115,7 @@ def done_criteria(pairs, tolerance_passed, ci_level=0.95):
     )
 
 
-def compare(pool, entries, indices, params, simulate_batch, a, c):
+def compare(pool, entries, indices, params, simulate_batch, a, c, bank_report=False):
     normal = params is None
     result = dict(N=len(indices))
     values = {}
@@ -144,7 +165,7 @@ def compare(pool, entries, indices, params, simulate_batch, a, c):
     result["paired_difference"] = {
         k: estimate(v - values["bc"][k], c) for k, v in values["robust"].items()
     }
-    if not normal:
+    if not normal or bank_report:
         result["primary"] = {
             "not_at_fault_collision": {
                 "bc": result["bc"]["not_at_fault_collision"],
@@ -152,10 +173,18 @@ def compare(pool, entries, indices, params, simulate_batch, a, c):
                 "paired_difference": result["paired_difference"]["not_at_fault_collision"],
             }
         }
+    if bank_report:
+        result["primary"]["not_at_fault_collision"].update(
+            discordance(
+                values["bc"]["not_at_fault_collision"], values["robust"]["not_at_fault_collision"]
+            )
+        )
     return result
 
 
-def evaluate(pool, entries, bank_ids, planners, frozen, retrained, c, a, meta, output):
+def evaluate(
+    pool, entries, bank_ids, planners, frozen, retrained, c, a, meta, output, holdout=frozenset()
+):
     start = time.monotonic()
     runs = {
         name: jax.jit(
@@ -166,27 +195,36 @@ def evaluate(pool, entries, bank_ids, planners, frozen, retrained, c, a, meta, o
         for name, planner in planners.items()
     }
     result = dict(meta=meta)
-    for group, ids in split(entries, bank_ids).items():
+    for group, ids in split(entries, bank_ids, holdout).items():
         candidates = [i for i in ids if entries[i]["candidate"]]
         result[group] = {}
         for mode, params in dict(
             normal=None, frozen_adversary=frozen, retrained_adversary=retrained
         ).items():
+            if mode == "retrained_adversary" and params is None:
+                result[group][mode] = dict(skipped=True)
+                continue
             subset = ids if params is None else candidates
             print(group, mode, len(subset), flush=True)
-            result[group][mode] = compare(pool, entries, subset, params, runs, a, c)
+            result[group][mode] = compare(
+                pool, entries, subset, params, runs, a, c, group == "held_out_bank"
+            )
     result["tolerance"] = tolerance(result["held_out"]["normal"], c.tolerance)
-    result["done_criteria"] = done_criteria(
-        {
-            mode: result["held_out"][mode]["paired_difference"]["not_at_fault_collision"]
-            for mode in ("frozen_adversary", "retrained_adversary")
-        },
-        result["tolerance"]["passed"],
-        c.ci_level,
-    )
+    if retrained is None:
+        result["done_criteria"] = dict(passed=False, reason="retrained adversary not run")
+    else:
+        result["done_criteria"] = done_criteria(
+            {
+                mode: result["held_out"][mode]["paired_difference"]["not_at_fault_collision"]
+                for mode in ("frozen_adversary", "retrained_adversary")
+            },
+            result["tolerance"]["passed"],
+            c.ci_level,
+        )
     meta.update(
-        excluded_bank_ids=len(bank_ids),
-        N={k: v["N"] for k, v in result["held_out"].items()},
+        excluded_bank_ids=len(bank_ids) + len(holdout),
+        held_out_bank_N=len(holdout),
+        N={k: v["N"] for k, v in result["held_out"].items() if "N" in v},
         seen_bank_N=len(bank_ids),
         eval_wall_seconds=time.monotonic() - start,
     )

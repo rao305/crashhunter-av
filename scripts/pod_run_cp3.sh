@@ -14,6 +14,13 @@ export ADV_CHECKPOINT=${ADV_CHECKPOINT:-$workspace/cp2.msgpack}
 export CP3_BANK=${CP3_BANK:-$workspace/cp2_bank_filtered.npz}
 export CP3_TRAIN_SECONDS=${CP3_TRAIN_SECONDS:-5400}
 export CP3_ADV_RETRAIN_SECONDS=${CP3_ADV_RETRAIN_SECONDS:-2400}
+export CP3_KL_COEF=${CP3_KL_COEF:-0.00022222222222222223}
+export CP3_SIGMA0=${CP3_SIGMA0:-0.02}
+export CP3_LR=${CP3_LR:-1e-5}
+export CP3_BANK_FRACTION=${CP3_BANK_FRACTION:-0.25}
+export CP3_ADV_FRACTION=${CP3_ADV_FRACTION:-0.5}
+export CP3_BANK_LIVE=${CP3_BANK_LIVE:-0}
+export CP3_HOLDOUT_BANK=${CP3_HOLDOUT_BANK:-}
 pipeline=(.venv/bin/python -m crashhunter.pipelines.cp3)
 
 verify() {
@@ -24,11 +31,14 @@ verify() {
 }
 
 preflight() {
-    printf 'Plan (s) preflight 10 install 220 smoke 30 credentials 15 manifests 10 cache 1800 train %s retrain %s eval 600 pack 30\n' "$CP3_TRAIN_SECONDS" "$CP3_ADV_RETRAIN_SECONDS"
+    printf 'Plan (s) preflight 10 install 220 smoke 30 credentials 15 manifests 10 cache 1800 train %s retrain %s eval 600 pack 30 CP3_KL_COEF=%s CP3_SIGMA0=%s CP3_LR=%s CP3_BANK_FRACTION=%s CP3_ADV_FRACTION=%s CP3_BANK_LIVE=%s CP3_HOLDOUT_BANK=%s\n' "$CP3_TRAIN_SECONDS" "$CP3_ADV_RETRAIN_SECONDS" "$CP3_KL_COEF" "$CP3_SIGMA0" "$CP3_LR" "$CP3_BANK_FRACTION" "$CP3_ADV_FRACTION" "$CP3_BANK_LIVE" "$CP3_HOLDOUT_BANK"
     gpu_preflight
     verify BC_CHECKPOINT "$BC_CHECKPOINT" "${BC_CHECKPOINT_SHA256:-}"
     verify ADV_CHECKPOINT "$ADV_CHECKPOINT" "${ADV_CHECKPOINT_SHA256:-}"
     verify CP3_BANK "$CP3_BANK" "${CP3_BANK_SHA256:-}"
+    if [[ -n $CP3_HOLDOUT_BANK ]]; then
+        verify CP3_HOLDOUT_BANK "$CP3_HOLDOUT_BANK" "${CP3_HOLDOUT_BANK_SHA256:-}"
+    fi
     [[ $CP3_BANK == *.npz && -s ${CP3_BANK%.npz}.json ]] || { echo 'Missing bank pair'; exit 1; }
     if (( $(df -Pk "$workspace" | awk 'END {print $4}') < 50*1024*1024 )); then
         echo 'Need 50 GiB free'

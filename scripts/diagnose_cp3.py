@@ -74,8 +74,7 @@ def replay(c, n, size, iterations):
     rng = np.random.default_rng(c.seed)
     counts = np.zeros(size, dtype=int)
     for _ in range(iterations):
-        ids, live, _ = robust.mix(rng, c, n, size)
-        assert not live[ids >= n].any()
+        ids, _, _ = robust.mix(rng, c, n, size)
         np.add.at(counts, ids[ids >= n] - n, 1)
     return counts.tolist()
 

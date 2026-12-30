@@ -58,7 +58,7 @@ def mix(rng, c, n, bank_size):
     ids = np.concatenate(
         (rng.integers(n, size=c.num_envs - bank), n + rng.integers(bank_size, size=bank))
     )
-    live = np.repeat([False, True, False], list(counts.values()))
+    live = np.repeat([False, True, getattr(c, "bank_live", False)], list(counts.values()))
     return ids, live, counts
 
 
@@ -158,7 +158,7 @@ def episode(params, adversary, scene, live, key, c, a, model, tracker):
 
 
 @partial(jax.jit, static_argnames=("c", "a", "model", "tracker"))
-def iteration(state, reference, adversary, scenes, live, key, c, a, model, tracker):
+def iteration(state, reference, adversary, scenes, live, sources, key, c, a, model, tracker):
     roll, learn = jax.random.split(key)
     data, parts = jax.vmap(
         lambda s, flag, k: episode(state.params, adversary, s, flag, k, c, a, model, tracker),
@@ -202,7 +202,15 @@ def iteration(state, reference, adversary, scenes, live, key, c, a, model, track
         )
 
     state, stats = jax.lax.scan(epoch, state, jax.random.split(learn, c.epochs))
+    by_source = {}
+    for i, name in enumerate(("normal", "live", "bank")):
+        mask = sources == i
+        by_source[name] = {
+            k: jnp.where(mask, parts[k].sum(0), 0).sum() / jnp.maximum(mask.sum(), 1)
+            for k in ("collision_not_at_fault", "collision_at_fault", "offroad", "progress")
+        }
     return state, dict(
+        by_source=by_source,
         **jax.tree.map(jnp.mean, stats),
         reward=data["reward"].sum(0).mean(),
         **jax.tree.map(lambda x: x.sum(0).mean(), parts),
@@ -229,13 +237,14 @@ def fit(pool, bank, checkpoint, adversary, c, a, max_iterations=100000):
             cache.batch(bank, ids[ids >= n] - n),
         )
         key, k = jax.random.split(key)
+        sources = np.repeat(np.arange(3), list(counts.values()))
         state, stats = iteration(
-            state, checkpoint["params"], adversary, scenes, live, k, c, a, model, tracker
+            state, checkpoint["params"], adversary, scenes, live, sources, k, c, a, model, tracker
         )
         row = dict(
             iteration=i + 1,
             sources=counts,
-            **{k: float(v) for k, v in stats.items()},
+            **jax.tree.map(float, stats),
             seconds=time.monotonic() - start,
         )
         print(json.dumps(row, allow_nan=False), flush=True)

@@ -15,6 +15,17 @@ scp -P "$POD_PORT" source.tar.gz SHA256SUMS cp1.msgpack cp2.msgpack \
   cp2_bank_filtered.{npz,json} "root@$POD_HOST:/workspace/"
 ```
 
+### Optional held-out bank
+
+Before transferring inputs, run `uv run python scripts/split_cp3_bank.py "$INPUTS/cp2_bank_filtered.npz" --output "$INPUTS"` from the repository. It uses `runs/cp3-diag/bank_split.json` from the diagnosis. In both commands above replace `cp2_bank_filtered.{npz,json}` with `cp3_bank_train.{npz,json} held_out_bank.json`. In the launch command replace both occurrences of `cp2_bank_filtered.npz` with `cp3_bank_train.npz` and add these assignments before the script invocation.
+
+```bash
+CP3_HOLDOUT_BANK=/workspace/held_out_bank.json \
+CP3_HOLDOUT_BANK_SHA256=$(awk '$2=="held_out_bank.json"{print $1}' ../SHA256SUMS) \
+```
+
+Preflight verifies the optional ID file digest. Use the training pair and holdout list together to keep all 97 bank scenes out of the primary comparison.
+
 ## Launch
 
 On the pod compare SHA256SUMS with the local copy, then run the following in a persistent session with stdout forwarded to the container log. Replace the revision with the printed Git SHA. Arrange an external shutdown if no CP3 STAGE line appears within 15 minutes of startup.
@@ -61,15 +72,32 @@ Plan for about 2.92 hours ($0.82 at $0.28/h), with a four-hour allowance ($1.12)
 
 ## Training and replay
 
-The training cache uses CP2 candidates. Validation keeps all scenes with a candidate flag for the attack subsets. A matching index and nonempty shards allow reuse. Use a separate CP3 cache root because a candidate-only validation cache is incomplete. The sampler draws with replacement using seed 0. Each batch reserves adv_fraction (0.5) for attacks and bank_fraction (0.25) of those for bank replay, rounding counts to the nearest integer. The rest use logged traffic on training candidates. Live attacks use the frozen CP2 mean every five frames and convert controls at the current speed. Bank replay replaces only the selected vehicle's logged x, y, yaw and velocity components in its full validation scene. After the last valid sample the vehicle holds its pose at zero velocity.
+The Plan line prints the following overrides. The resolved ego config is saved in the loss history and results metadata.
 
-From frame 10, replan every 0.1 s for up to 80 transitions. The actor starts with the CP1 weights and tracker. With CP3Config.increment_actions=True it differences the ten predicted ego-frame xy waypoints starting at the origin, and samples displacements from a diagonal Gaussian with 20 learned state-independent log standard deviations initialized to log(sigma0), clipped to [−4, 1]. Default sigma0 is 0.02 m per axis per 0.2 s segment. Cumulative summation restores waypoints for tracking. This limits the upward arc-length bias from independent position noise near stops. PPO log probabilities and both KL means use displacement coordinates. To reproduce run one set increment_actions=False and sigma0=0.3. Run `uv run python scripts/diagnose_cp3.py --exploration` for local CPU checks. Pure pursuit feeds InvertibleBicycleModel. Deterministic inference uses the mean, exactly BC at initialization. A separate two-layer value MLP sees the same features.
+| Variable | Default | Range and meaning |
+| --- | --- | --- |
+| CP3_KL_COEF | 1/4500 | Nonnegative KL weight, supplied as a decimal |
+| CP3_SIGMA0 | 0.02 | Initial standard deviation in metres, exp(−4) through exp(1) |
+| CP3_LR | 1e-5 | Positive learning rate |
+| CP3_ADV_FRACTION | 0.5 | Fraction of all slots allocated to attacks, 0 to 1 |
+| CP3_BANK_FRACTION | 0.25 | Fraction of attacks from the bank, 0 to 1 |
+| CP3_BANK_LIVE | 0 | 0 replays recorded tracks, 1 runs the frozen adversary on the original bank scenes as in frozen evaluation |
 
-PPO adds kl_coef (0.1) times the active-step mean of KL(current || frozen BC) to the loss. Per step sum 0.5 × [exp(2d) − 1 − 2d + ((mean − BC mean)/sigma0)²] over coordinates, with d = log_std − log(sigma0). The reference uses fixed sigma0. Reward is the increment in CP1 route progress fraction, which is retained even when a collision ends the episode, minus 3 for an ego overlap that is not assigned to the adversary and 2 for ego off-road. Either ego overlap ends the episode: an adversary-at-fault overlap ends it without the -3 penalty, while a not-at-fault overlap keeps the -3. Subtract 0.0001 per unit of absolute jerk above 10 m/s³, 0.001 per unit of absolute lateral acceleration above 3 m/s² and 0.005 per metre of logged path deviation beyond 2 m. CP3Config fixes weights and sampling before launch. The retrain stage initializes CP2 PPO from the supplied adversary, using its revised fault and kinematic rules against the deterministic robust ego on training candidates.
+`CP3_TRAIN_SECONDS` must be a positive integer. Set `CP3_ADV_RETRAIN_SECONDS=0` for a diagnostic run. This omits the retrained checkpoint and history, reports `{"skipped": true}` for each retrained mode and sets `done_criteria.passed` to false with reason `retrained adversary not run`.
+
+**Stage check** — After about 15 minutes of training, average `by_source.normal.collision_not_at_fault` over recent iterations with normal episodes. It should be within a few percentage points of deterministic evaluation (~1–3%). **Stop the pod if this penalized collision rate is still above 10%.** Each source reports episode sums averaged over its slots. Offroad is the signed reward contribution. Ignore zero placeholders for sources with zero slots.
+
+The training cache uses CP2 candidates. Validation keeps all scenes with a candidate flag for the attack subsets. A matching index and nonempty shards allow reuse. Use a separate CP3 cache root because a candidate-only validation cache is incomplete. The sampler draws with replacement using seed 0. Each batch reserves adv_fraction (0.5) for attacks and bank_fraction (0.25) of those for bank scenes, rounding counts to the nearest integer. The rest use logged traffic on training candidates. Live attacks use the frozen CP2 mean every five frames and convert controls at the current speed. Bank replay replaces only the selected vehicle's logged x, y, yaw and velocity components in its full validation scene. After the last valid sample the vehicle holds its pose at zero velocity.
+
+From frame 10, replan every 0.1 s for up to 80 transitions. The actor starts with the CP1 weights and tracker. With CP3Config.increment_actions=True it differences the ten predicted ego-frame xy waypoints starting at the origin, and samples displacements from a diagonal Gaussian with 20 learned state-independent log standard deviations initialized to log(sigma0), clipped to [−4, 1]. Default sigma0 is 0.02 m per axis per 0.2 s segment. Cumulative summation restores waypoints for tracking. This limits the upward arc-length bias from independent position noise near stops. PPO log probabilities and both KL means use displacement coordinates. To reproduce run one set increment_actions=False, sigma0=0.3 and kl_coef=0.1. Run `uv run python scripts/diagnose_cp3.py --exploration` for local CPU checks. Pure pursuit feeds InvertibleBicycleModel. Deterministic inference uses the mean, exactly BC at initialization. A separate two-layer value MLP sees the same features.
+
+The default KL weight is 0.5 × 0.1 × (0.02 / 0.3)² = 1/4500 ≈ 0.0002222222. Dividing by 0.02² gives 0.55556, half the run 1 value of 0.1 / 0.3² ≈ 1.11111 per squared metre before the shared factor of 0.5. PPO adds kl_coef times the active-step mean of KL(current || frozen BC) to the loss. Per step sum 0.5 × [exp(2d) − 1 − 2d + ((mean − BC mean)/sigma0)²] over coordinates, with d = log_std − log(sigma0). The reference uses fixed sigma0. Reward is the increment in CP1 route progress fraction, which is retained even when a collision ends the episode, minus 3 for an ego overlap that is not assigned to the adversary and 2 for ego off-road. Either ego overlap ends the episode: an adversary-at-fault overlap ends it without the -3 penalty, while a not-at-fault overlap keeps the -3. Subtract 0.0001 per unit of absolute jerk above 10 m/s³, 0.001 per unit of absolute lateral acceleration above 3 m/s² and 0.005 per metre of logged path deviation beyond 2 m. CP3Config fixes weights and sampling before launch. The retrain stage initializes CP2 PPO from the supplied adversary, using its revised fault and kinematic rules against the deterministic robust ego on training candidates.
 
 ## Read the comparison
 
-All bank IDs are reserved as seen_bank, even if a short run samples only some. With the reviewed 97-scene bank expect 1903 held-out normal scenarios and 900 of the original 997 candidates in each attack mode. Both planners see the same ordered IDs. The separate seen_bank section repeats all three comparisons on those validation scenes. Only training uses the stored attack trajectories.
+All training bank IDs are reserved as seen_bank, even if a short run samples only some. With the reviewed 97-scene bank expect 1903 held-out normal scenarios and 900 of the original 997 candidates in each attack mode. Both planners see the same ordered IDs. The separate seen_bank section repeats all three comparisons on those validation scenes. Only training uses the stored attack trajectories.
+
+With the diagnosis split, 67 scenes enter `seen_bank` and 30 enter `held_out_bank`. The latter group is excluded from both other groups and never gates the verdict. For normal, frozen and retrained evaluation, its `primary.not_at_fault_collision` includes BC and robust counts, discordant counts (`bc_only`, `robust_only`), the exact two-sided McNemar p-value (`mcnemar_p`, 1 with no discordance) and the paired bootstrap interval for robust minus BC.
 
 Normal runs use full CP1 rollouts and first-contact categories. For the supplementary normal fault measure apply the revised rule to the first overlapping slot. Attacks stop at the first ego failure and measure progress against the full route.
 

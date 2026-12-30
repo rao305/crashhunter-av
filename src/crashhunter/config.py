@@ -181,9 +181,10 @@ class CP3Config(_Checkpoint):
     num_envs: int = 128
     adv_fraction: float = 0.5
     bank_fraction: float = 0.25
+    bank_live: bool = False
     increment_actions: bool = True
     sigma0: float = 0.02
-    kl_coef: float = 0.1
+    kl_coef: float = 1 / 4500
     lr: float = 1e-5
     gamma: float = 0.99
     gae_lambda: float = 0.95

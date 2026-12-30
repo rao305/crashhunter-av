@@ -37,6 +37,13 @@ def test_kl():
     assert jnp.all(grad > 0)
 
 
+def test_metre_penalty():
+    def penalty(coef, sigma):
+        return float(coef * robust.kl(jnp.ones(1), jnp.log(sigma), jnp.zeros(1), sigma))
+
+    assert penalty(C.kl_coef, C.sigma0) / penalty(0.1, 0.3) == pytest.approx(0.5)
+
+
 def test_mix():
     def draw():
         return robust.mix(np.random.default_rng(5), CP3Config(), 100, 10)
@@ -64,7 +71,18 @@ def test_bank(checkpoint):
     scene = jax.device_get(make_scene("straight"))
     track = {"adversary_" + k: np.array([1.0, 2.0]) for k in ("x", "y", "yaw", "vel_x", "vel_y")}
     track["adversary_valid"] = np.ones(2, bool)
-    s, _ = env.reset(robust.bank_scene(scene, 2, track), A)
+    bank = robust.bank_scene(scene, 2, track)
+    s, obs = env.reset(bank, A)
+    ids, live, counts = robust.mix(np.random.default_rng(0), replace(C, bank_live=True), 1, 1)
+    assert counts["bank"] == 1 and ids[-1] == 1 and live[-1]
+    controlled = s
+    held = ppo.model.apply(ppo.initialize(0), obs)[0]
+    for _ in range(A.horizon):
+        controlled, obs, _, done, _ = env.step(
+            controlled, ppo.controls(held, obs[6]), A, live=live[-1], planner=bc.planner(checkpoint)
+        )
+        assert controlled.index == 2 and controlled.scene.current_sim_trajectory.x[2, 0] != 2
+    assert done
     step = jax.jit(
         lambda s: env.step(s, jnp.zeros(2), A, live=False, planner=bc.planner(checkpoint))[0]
     )
@@ -76,28 +94,57 @@ def test_bank(checkpoint):
 
 def test_fit(checkpoint):
     pool = jax.device_get(batch_scenes(make_scene("straight")))
-    _, stats = robust.fit(pool, pool, checkpoint, ppo.initialize(0), C, A, 2)
+    _, stats = robust.fit(
+        pool,
+        jax.device_get(batch_scenes(_collision_scene(False))),
+        checkpoint,
+        ppo.initialize(0),
+        C,
+        A,
+        2,
+    )
     assert len(stats["history"]) == 2
     for row in stats["history"]:
+        sources = row["by_source"]
+        assert sources["bank"]["collision_not_at_fault"] == 1
+        assert sources["normal"]["collision_not_at_fault"] == 0
+        for key in ("collision_not_at_fault", "collision_at_fault", "offroad", "progress"):
+            total = sum(n * sources[k][key] for k, n in row["sources"].items())
+            assert total / C.num_envs == pytest.approx(row[key], abs=1e-6)
         assert np.isfinite(row["loss"]) and row["kl"] >= 0
 
 
 def test_evaluation(checkpoint, tmp_path):
     from crashhunter.eval import runner
 
-    entries = [dict(scenario_id=k, candidate=k != "c", adversary_index=2) for k in "abc"]
-    assert runner.split(entries, {"b"}) == dict(held_out=[0, 2], seen_bank=[1])
+    entries = [dict(scenario_id=k, candidate=k != "c", adversary_index=2) for k in "abcd"]
+    assert runner.split(entries, {"b"}) == dict(held_out=[0, 2, 3], seen_bank=[1])
     scene = make_scene("straight")
-    pool = jax.device_get(batch_scenes(scene, scene, scene))
+    pool = jax.device_get(batch_scenes(scene, scene, scene, scene))
     planner = bc.planner(checkpoint)
     params = ppo.initialize(1)
     path = tmp_path / "evaluation.json"
     runner.evaluate(
-        pool, entries, {"b"}, dict(bc=planner, robust=planner), params, params, C, A, {}, path
+        pool,
+        entries,
+        {"b"},
+        dict(bc=planner, robust=planner),
+        params,
+        params,
+        C,
+        A,
+        {},
+        path,
+        {"d"},
     )
     report = json.loads(path.read_text())
     assert report["meta"]["N"] == dict(normal=2, frozen_adversary=1, retrained_adversary=1)
     assert report["seen_bank"]["normal"]["N"] == 1
+    for mode in report["held_out"]:
+        pair = report["held_out_bank"][mode]["primary"]["not_at_fault_collision"]
+        assert pair["bc"]["n"] == pair["robust"]["n"] == 1
+        assert pair["bc_only"] == pair["robust_only"] == 0
+        assert pair["mcnemar_p"] == 1 and pair["paired_difference"]["ci95"] == [0, 0]
     assert report["tolerance"]["passed"]
     for mode, result in report["held_out"].items():
         assert result["paired_difference"]["progress"]["ci95"] == [0, 0]
@@ -212,6 +259,10 @@ def test_pack(tmp_path, monkeypatch):
     with tarfile.open(archive) as tar:
         assert set(map(str, paths)) <= set(tar.getnames())
         assert json.load(tar.extractfile("run_info.json"))["git_commit"] == "mock"
+    monkeypatch.setenv("CP3_ADV_RETRAIN_SECONDS", "0")
+    cp3.pack(tmp_path, times, log, archive)
+    with tarfile.open(archive) as tar:
+        assert not any("cp3_adversary" in name for name in tar.getnames())
 
 
 def test_full_validation_cache(tmp_path, monkeypatch):
@@ -351,3 +402,59 @@ def test_deterministic_bc_control(checkpoint):
     points = jnp.stack((jnp.arange(1, 11), jnp.zeros(10)), axis=1)
     np.testing.assert_array_equal(tracking.control(points, 4.0), [2.0, 0.0])
     np.testing.assert_array_equal(robust.waypoints(robust.action_mean(points, C), C), points)
+
+
+def test_holdout(tmp_path):
+    import runpy
+
+    from crashhunter.eval.cp2_bank import read_bank
+    from crashhunter.eval.runner import discordance, split
+
+    bank = tmp_path / "bank.npz"
+    entries = [dict(scenario_id=k, candidate=True) for k in "abc"]
+    np.savez(bank, scenario_id=list("abc"), actions=np.arange(3))
+    bank.with_suffix(".json").write_text(json.dumps(dict(entries=entries)))
+    spec = tmp_path / "split.json"
+    spec.write_text(json.dumps(dict(train=["c", "a"], held_out_bank=["b"])))
+    runpy.run_path("scripts/split_cp3_bank.py")["split_bank"](bank, spec, tmp_path)
+    index, arrays = read_bank(tmp_path / "cp3_bank_train.npz")
+    assert index["count"] == 2 and arrays["actions"].tolist() == [0, 2]
+    assert json.loads((tmp_path / "held_out_bank.json").read_text()) == ["b"]
+    with pytest.raises(ValueError):
+        split(entries, {"b"}, {"b"})
+    pair = discordance(np.array([1] * 6 + [0]), np.array([0] * 6 + [1]))
+    assert pair == dict(bc_only=6, robust_only=1, mcnemar_p=0.125)
+
+
+def test_skip_retrain(monkeypatch, tmp_path):
+    from crashhunter.eval import runner
+    from crashhunter.pipelines import cp3
+
+    monkeypatch.setenv("CP3_ADV_RETRAIN_SECONDS", "0")
+    c = cp3.run_config()
+    assert c.adv_retrain_seconds == 0
+    monkeypatch.setattr(runner, "compare", lambda *args: dict(N=1))
+    monkeypatch.setattr(runner, "tolerance", lambda *args: dict(passed=True))
+    output = tmp_path / "results.json"
+    entries = [dict(scenario_id=k, candidate=True) for k in "abc"]
+    runner.evaluate(None, entries, {"a"}, {}, {}, None, c, A, {}, output, {"b"})
+    result = json.loads(output.read_text())
+    for group in ("held_out", "seen_bank", "held_out_bank"):
+        assert result[group]["retrained_adversary"] == dict(skipped=True)
+    assert result["done_criteria"] == dict(passed=False, reason="retrained adversary not run")
+
+
+def test_overrides(monkeypatch):
+    from crashhunter.pipelines.cp3 import run_config
+
+    values = dict(kl_coef=0, sigma0=0.1, lr=0.001, bank_fraction=0.6, adv_fraction=1, bank_live=1)
+    for key, value in values.items():
+        monkeypatch.setenv("CP3_" + key.upper(), str(value))
+    config = run_config()
+    assert config.bank_live is True and config.to_dict().items() >= values.items()
+    for key, invalid in zip(values, ["-1", "0.01", "nan", "1.1", "-1", "true"], strict=True):
+        name = "CP3_" + key.upper()
+        monkeypatch.setenv(name, invalid)
+        with pytest.raises(ValueError, match=name):
+            run_config()
+        monkeypatch.setenv(name, str(values[key]))
