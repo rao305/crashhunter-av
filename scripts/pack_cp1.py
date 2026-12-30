@@ -7,6 +7,8 @@ import tarfile
 import time
 from pathlib import Path
 
+from crashhunter.utils.revision import git_sha
+
 
 def capture(*args):
     return subprocess.check_output(args, text=True).strip()
@@ -18,10 +20,7 @@ def main(times, log, archive):
         key: int(value) for key, value in (line.split() for line in times.read_text().splitlines())
     }
     info = Path("logs/run_info.json")
-    try:
-        sha = capture("git", "rev-parse", "HEAD")
-    except (OSError, subprocess.CalledProcessError):
-        sha = None
+    sha = git_sha()
     metadata = dict(
         git_sha=sha,
         pip_freeze=capture("uv", "pip", "freeze", "--python", sys.executable).splitlines(),

@@ -31,8 +31,30 @@ def test_bad(monkeypatch, capsys, caplog):
     assert "unique-test-token" not in repr(exc.value) + caplog.text + str(capsys.readouterr())
 
 
-def test_unset(monkeypatch):
+def test_unset(monkeypatch, tmp_path):
     monkeypatch.delenv(SOURCE, raising=False)
     monkeypatch.setenv(TARGET, "existing")
-    assert setup_credentials() is None
+    assert setup_credentials(tmp_path / "missing") is None
     assert os.environ[TARGET] == "existing"
+
+
+def test_proc(tmp_path, monkeypatch, capsys, caplog):
+    from crashhunter.utils.gcp_credentials import has_credentials
+
+    monkeypatch.delenv(SOURCE, raising=False)
+    proc = tmp_path / "environ"
+    proc.write_bytes(b"broken\0OTHER=foo\0" + SOURCE.encode() + b"\0")
+    assert not has_credentials(proc) and setup_credentials(proc) is None
+    prefix = proc.read_bytes() + SOURCE.encode() + b"="
+    proc.write_bytes(prefix + b'{"token":"fake=marker"}\0')
+    assert has_credentials(proc)
+    path = setup_credentials(proc)
+    try:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert path.read_text() == '{"token":"fake=marker"}'
+    finally:
+        cleanup_credentials(path)
+    proc.write_bytes(prefix + b"fake=marker\0")
+    with pytest.raises(ValueError) as exc:
+        setup_credentials(proc)
+    assert "fake=marker" not in repr(exc.value) + caplog.text + str(capsys.readouterr())

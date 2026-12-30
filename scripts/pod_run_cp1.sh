@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# For a git archive, pass GIT_COMMIT=<source-sha> bash scripts/pod_run_cp1.sh
 umask 077
 mkdir -p logs
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -34,7 +35,7 @@ preflight() {
         printf 'Need 30 GiB free on /workspace\n' >&2
         exit 1
     fi
-    if [[ -z ${GOOGLE_APPLICATION_CREDENTIALS_JSON:-} ]]; then
+    if ! PYTHONPATH=src python3 -c 'from crashhunter.utils.gcp_credentials import has_credentials; ok = has_credentials(); print(str(ok).lower()); raise SystemExit(int(not ok))'; then
         printf 'Missing pod credential secret\n' >&2
         exit 1
     fi
