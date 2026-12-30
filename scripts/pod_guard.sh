@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by the CP2 launchers and the detached timer.
+# Shared by the CP2 and CP3 launchers and the detached timer.
 workspace=${WORKSPACE:-/workspace}
 marker=$workspace/.cp2_keepalive
 
@@ -97,8 +97,8 @@ guard_start() {
     touch "$log"
     # Each background job leads its own process group for timeout cleanup.
     set -m
-    if [[ $prefix == CP2 ]]; then
-        python3 scripts/pod_watchdog.py "$log" "$$" &
+    if [[ $prefix == CP2 || $prefix == CP3 ]]; then
+        python3 scripts/pod_watchdog.py "$log" "$$" "$prefix" &
         monitor=$!
     fi
     cancel_timer
@@ -117,7 +117,7 @@ stage() {
     label=$1
     local start=$SECONDS status=0
     shift
-    printf 'CP2 STAGE %s start\n' "$label" | tee -a "$log"
+    printf '%s STAGE %s start\n' "${prefix%% *}" "$label" | tee -a "$log"
     (
         set +m
         exec > >(tee -a "$log") 2>&1
@@ -125,8 +125,8 @@ stage() {
         beat=''
         trap finish_worker EXIT
         printf '%s start %s\n' "$(date -u -Is)" "$label"
-        case "$label" in
-            *install|5-bc|render)
+        case "$prefix:$label" in
+            CP3:*|*install|*:5-bc|*:render)
                 python3 scripts/pod_watchdog.py --heartbeat "$label" &
                 beat=$!
                 ;;
