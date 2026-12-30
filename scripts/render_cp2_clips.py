@@ -20,6 +20,8 @@ from crashhunter.data import womd
 from crashhunter.eval.adversary import scenario_row, simulate
 from crashhunter.eval.metrics import write_metrics_json
 from crashhunter.pipelines import cp2
+from crashhunter.planners import bc
+from crashhunter.train import robust
 from crashhunter.utils.gcp_credentials import cleanup_credentials, setup_credentials
 from crashhunter.utils.revision import git_sha
 from crashhunter.viz.side_by_side import render
@@ -87,9 +89,100 @@ def check(bank, left, right, tracks, allow=False):
     return "ok"
 
 
+def evaluation_config(configs):
+    c = cp2.run_config()
+    settings = configs.copy()
+    # Allow relocating the validation files while retaining evaluation settings.
+    if "data" in settings:
+        for key in ("validation_path", "data_path"):
+            if value := getattr(c.data, key):
+                settings["data"][key] = value
+    for key in ("data", "tuning", "idm"):
+        if key in settings:
+            settings[key] = replace(getattr(c, key), **settings[key])
+    return replace(c, **settings)
+
+
+def compare(args):
+    if args.group_ids:
+        ids = json.loads(args.group_ids.read_text())
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+            raise ValueError("--group-ids must contain a JSON list of scenario IDs")
+        if missing := set(args.ids) - set(ids):
+            raise ValueError(f"IDs outside group {args.group}: {sorted(missing)}")
+
+    configs = {}
+    if args.cp3_results:
+        results = json.loads(args.cp3_results.read_text())
+        if args.group and args.group not in results:
+            raise ValueError(f"Unknown CP3 group: {args.group}")
+        if args.group and args.mode:
+            entry = results[args.group].get(args.mode)
+            if entry is None or entry.get("skipped"):
+                raise ValueError(f"Unavailable CP3 evaluation: {args.group}/{args.mode}")
+        configs = results.get("meta", {}).get("configs", {}).get("adversary", {})
+    c = evaluation_config(configs)
+    planners = (
+        bc.planner(bc.load(args.bc_checkpoint)),
+        bc.planner(robust.load(args.robust_checkpoint)),
+    )
+    adversary = args.adversary_checkpoint.read_bytes()
+    params = serialization.msgpack_restore(adversary)
+    clips = []
+    report = dict(
+        git_commit=git_sha(),
+        mode=args.compare,
+        adversary_label=args.adversary_label,
+        group=args.group,
+        cp3_mode=args.mode,
+        bc_checkpoint_sha256=hashlib.sha256(args.bc_checkpoint.read_bytes()).hexdigest(),
+        robust_checkpoint_sha256=hashlib.sha256(args.robust_checkpoint.read_bytes()).hexdigest(),
+        adversary_checkpoint_sha256=hashlib.sha256(adversary).hexdigest(),
+        clips=clips,
+    )
+    scenes = load_scenes(args.source, args.cache_dir, args.ids, c.data)
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    def run(name, planner, seed):
+        data, _, state, hit = jax.device_get(rollout(params, scenes[name], c, planner, False, seed))
+        return scenario_row(data, name), state, hit
+
+    for name in args.ids:
+        ok, reason, _ = inspect_candidate(scenes[name])
+        if not ok:
+            raise ValueError(f"{name} failed candidate selection: {REASONS[int(reason)]}")
+        for seed in args.seeds:
+            left, right = (run(name, planner, seed) for planner in planners)
+            save = left[0]["not_at_fault_collision"] and not right[0]["collided"]
+            clip = dict(scenario_id=name, seed=seed, bc=left[0], robust=right[0], save=save)
+            if not args.report_only:
+                path = args.out / f"{name}_seed{seed}.mp4"
+                frames = render(
+                    left, right, path, seed, adversary_label=args.adversary_label, save=save
+                )
+                clip.update(
+                    file=path.name,
+                    frames=frames,
+                    sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                )
+            clips.append(clip)
+    write_metrics_json(args.out / ("report.json" if args.report_only else "clips.json"), report)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--artifacts", type=Path, required=True)
+    p.add_argument("--artifacts", type=Path)
+    p.add_argument("--compare", choices=("bc-robust",))
+    p.add_argument("--robust-checkpoint", type=Path)
+    p.add_argument("--adversary-checkpoint", type=Path)
+    p.add_argument("--adversary-label", default="adversary")
+    p.add_argument("--cp3-results", type=Path)
+    p.add_argument("--group")
+    p.add_argument("--mode", help="Evaluation mode within the CP3 results group")
+    p.add_argument("--group-ids", type=Path)
+    p.add_argument(
+        "--report-only", action="store_true", help="Write report.json without encoding video"
+    )
     p.add_argument(
         "--bc-checkpoint", type=Path, default=os.getenv("BC_CHECKPOINT", "/workspace/cp1.msgpack")
     )
@@ -103,23 +196,25 @@ def main(argv=None):
         default=Path(os.getenv("CP2_CACHE", "/workspace/cache/cp2")) / "validation",
     )
     p.add_argument("--seeds", nargs="+", type=int, default=[0])
-    p.add_argument("--out", type=Path, default=Path("clips/cp2"))
+    p.add_argument("--out", type=Path)
     p.add_argument("--ego", choices=("bc", "idm"))
     p.add_argument("--allow-mismatch", action="store_true")
     args = p.parse_args(argv)
+    if args.compare:
+        if not args.ids or not args.robust_checkpoint or not args.adversary_checkpoint:
+            p.error("--compare requires --ids, --robust-checkpoint and --adversary-checkpoint")
+        if any(not name or Path(name).name != name or name == ".." for name in args.ids):
+            p.error("Invalid scenario ID")
+        args.out = args.out or Path("clips/cp3")
+        return compare(args)
+    if args.report_only:
+        p.error("--report-only requires --compare")
+    if not args.artifacts:
+        p.error("the following arguments are required: --artifacts")
+    args.out = args.out or Path("clips/cp2")
     root = args.artifacts
     meta = json.loads((root / cp2.RESULT).read_text())["meta"]
-    c = cp2.run_config()
-    settings = meta.get("configs", {}).copy()
-    # Allow relocating the validation files while retaining evaluation settings.
-    if "data" in settings:
-        for key in ("validation_path", "data_path"):
-            if value := getattr(c.data, key):
-                settings["data"][key] = value
-    for key in ("data", "tuning", "idm"):
-        if key in settings:
-            settings[key] = replace(getattr(c, key), **settings[key])
-    c = replace(c, **settings)
+    c = evaluation_config(meta.get("configs", {}))
     ego = args.ego or meta["ego"]
     planner, target = cp2.make_target(ego, meta.get("manifest_sha256"), args.bc_checkpoint)
     if (
