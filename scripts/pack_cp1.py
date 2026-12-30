@@ -22,7 +22,7 @@ def main(times, log, archive):
     info = Path("logs/run_info.json")
     sha = git_sha()
     metadata = dict(
-        git_sha=sha,
+        git_commit=sha,
         pip_freeze=capture("uv", "pip", "freeze", "--python", sys.executable).splitlines(),
         nvidia_smi=capture("nvidia-smi"),
         seconds=durations,

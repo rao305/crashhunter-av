@@ -50,3 +50,30 @@ def test_analysis(tmp_path):
         [sys.executable, "scripts/analyze_cp1_results.py", path], text=True
     )
     assert "unattributed 1 A" in output and "side 1 A" in output
+
+
+def test_archive_revision(tmp_path, monkeypatch):
+    import json
+    import runpy
+    import tarfile
+
+    pack = runpy.run_path("scripts/pack_cp1.py")["main"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_COMMIT", "fixture")
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: "mock")
+    for name in (
+        "results/cp1_baselines.json",
+        "checkpoints/cp1.msgpack",
+        "checkpoints/cp1.losses.json",
+        "manifests/training.json",
+        "manifests/validation.json",
+        "logs/run.log",
+        "times",
+    ):
+        path = Path(name)
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+    pack(Path("times"), Path("logs/run.log"), Path("out.tar.gz"))
+    with tarfile.open("out.tar.gz") as archive:
+        info = json.load(archive.extractfile("run_info.json"))
+    assert info["git_commit"] == "fixture" and "git_sha" not in info
