@@ -7,6 +7,7 @@ source scripts/pod_guard.sh
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 export PATH="$PATH:$HOME/.local/bin" PYTHONUNBUFFERED=1
 archive=${OUT_TARBALL:-$workspace/crashhunter_cp3_artifacts.tar.gz}
+export IDLE_MINUTES=${IDLE_MINUTES:-30}
 guard_start CP3 "logs/pod_cp3_${stamp}.log" "logs/times_cp3_${stamp}.tsv"
 export BC_CHECKPOINT=${BC_CHECKPOINT:-$workspace/cp1.msgpack}
 export ADV_CHECKPOINT=${ADV_CHECKPOINT:-$workspace/cp2.msgpack}
