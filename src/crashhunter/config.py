@@ -175,6 +175,9 @@ class CP3Config(_Checkpoint):
     train_seconds: int = 5400
     adv_retrain_seconds: int = 2400
     seed: int = 0
+    bootstrap_samples: int = 1000
+    ci_level: float = 0.95
+    bootstrap_seed: int = 0
     num_envs: int = 128
     adv_fraction: float = 0.5
     bank_fraction: float = 0.25

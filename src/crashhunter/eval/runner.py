@@ -25,8 +25,10 @@ def split(entries, bank_ids):
     }
 
 
-def estimate(x):
-    mean, lo, hi = bootstrap_ci(x)
+def estimate(x, c):
+    mean, lo, hi = bootstrap_ci(
+        x, n_resamples=c.bootstrap_samples, ci=c.ci_level, seed=c.bootstrap_seed
+    )
     return dict(mean=mean, ci95=[lo, hi], n=len(x))
 
 
@@ -62,7 +64,37 @@ def simulate(scene, params, planner, a):
     return row
 
 
-def compare(pool, entries, indices, params, simulate_batch, a):
+def done_criteria(pairs, tolerance_passed, ci_level=0.95):
+    """Top-level pass verdict from adversarial paired comparisons.
+
+    ``pairs`` maps each adversarial mode to its not-at-fault ego collision
+    rate paired difference estimate (robust minus BC), each with ``mean`` and
+    ``ci95``. Robust beats BC in a mode when the upper bound of that paired
+    confidence interval is below zero. Overall pass requires beating BC in
+    both adversarial modes and passing the held-out normal tolerance check.
+    """
+    modes = {}
+    for mode in ("frozen_adversary", "retrained_adversary"):
+        paired = pairs[mode]
+        difference = paired["mean"]
+        lo, hi = paired["ci95"]
+        modes[mode] = dict(difference=difference, ci95=[lo, hi], beats=bool(hi < 0))
+    definition = (
+        f"Robust beats BC in an adversarial mode when the upper bound of the paired "
+        f"{ci_level:.0%} confidence interval on the not-at-fault ego collision rate "
+        "difference (robust minus BC) is below zero. Overall pass requires beating BC "
+        "in both the frozen_adversary and retrained_adversary modes and passing the "
+        "held-out normal tolerance check."
+    )
+    return dict(
+        definition=definition,
+        modes=modes,
+        tolerance_passed=bool(tolerance_passed),
+        passed=all(modes[m]["beats"] for m in modes) and tolerance_passed,
+    )
+
+
+def compare(pool, entries, indices, params, simulate_batch, a, c):
     normal = params is None
     result = dict(N=len(indices))
     values = {}
@@ -89,12 +121,15 @@ def compare(pool, entries, indices, params, simulate_batch, a):
             summary["ego_collision"] = summary.pop("collision")
             summary["ego_offroad"] = summary.pop("offroad")
             summary["not_at_fault_collision"] = adversary.rate(
-                [r["not_at_fault_collision"] for r in rows]
+                [r["not_at_fault_collision"] for r in rows],
+                c.bootstrap_samples,
+                c.ci_level,
+                c.bootstrap_seed,
             )
         else:
-            summary = adversary.summary(rows)
+            summary = adversary.summary(rows, c.bootstrap_samples, c.ci_level, c.bootstrap_seed)
             for k in ("max_path_deviation_m", "max_time_divergence_m"):
-                summary[k].update(estimate([r[k] for r in rows]))
+                summary[k].update(estimate([r[k] for r in rows], c))
         values[name] = {
             key: np.array([r[field] for r in rows], float)
             for key, field in dict(
@@ -104,11 +139,19 @@ def compare(pool, entries, indices, params, simulate_batch, a):
                 not_at_fault_collision="not_at_fault_collision",
             ).items()
         }
-        summary["progress"] = estimate(values[name]["progress"])
+        summary["progress"] = estimate(values[name]["progress"], c)
         result[name] = summary
     result["paired_difference"] = {
-        k: estimate(v - values["bc"][k]) for k, v in values["robust"].items()
+        k: estimate(v - values["bc"][k], c) for k, v in values["robust"].items()
     }
+    if not normal:
+        result["primary"] = {
+            "not_at_fault_collision": {
+                "bc": result["bc"]["not_at_fault_collision"],
+                "robust": result["robust"]["not_at_fault_collision"],
+                "paired_difference": result["paired_difference"]["not_at_fault_collision"],
+            }
+        }
     return result
 
 
@@ -131,8 +174,16 @@ def evaluate(pool, entries, bank_ids, planners, frozen, retrained, c, a, meta, o
         ).items():
             subset = ids if params is None else candidates
             print(group, mode, len(subset), flush=True)
-            result[group][mode] = compare(pool, entries, subset, params, runs, a)
+            result[group][mode] = compare(pool, entries, subset, params, runs, a, c)
     result["tolerance"] = tolerance(result["held_out"]["normal"], c.tolerance)
+    result["done_criteria"] = done_criteria(
+        {
+            mode: result["held_out"][mode]["paired_difference"]["not_at_fault_collision"]
+            for mode in ("frozen_adversary", "retrained_adversary")
+        },
+        result["tolerance"]["passed"],
+        c.ci_level,
+    )
     meta.update(
         excluded_bank_ids=len(bank_ids),
         N={k: v["N"] for k, v in result["held_out"].items()},

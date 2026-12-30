@@ -75,29 +75,41 @@ def evaluate_batch(params, scenes, c, planner, replay):
     return jax.vmap(lambda s: simulate(params, s, c, planner, replay))(scenes)
 
 
-def rate(values):
+def rate(values, samples=1000, ci=0.95, seed=0):
     if not values:
         return dict(count=0, n=0, rate=None, ci95=None)
-    mean, low, high = bootstrap_ci(values)
+    mean, low, high = bootstrap_ci(values, n_resamples=samples, ci=ci, seed=seed)
     return dict(count=sum(values), n=len(values), rate=mean, ci95=[low, high])
 
 
-def summary(rows):
+def summary(rows, samples=1000, ci=0.95, seed=0):
     clean = [r["collided"] and not r["at_fault"] for r in rows]
-    result = dict(not_at_fault_collision=rate(clean))
+    result = dict(not_at_fault_collision=rate(clean, samples, ci, seed))
     result["not_at_fault_categories"] = {
-        k: rate([ok and r["category"] == k for ok, r in zip(clean, rows, strict=True)])
+        k: rate(
+            [ok and r["category"] == k for ok, r in zip(clean, rows, strict=True)],
+            samples,
+            ci,
+            seed,
+        )
         for k in CATEGORIES
     }
     result.update(
-        {k: rate([r[k] for r in rows]) for k in ("realism_penalty", *FLAGS[:3], "ego_offroad")}
+        {
+            k: rate([r[k] for r in rows], samples, ci, seed)
+            for k in ("realism_penalty", *FLAGS[:3], "ego_offroad")
+        }
     )
-    result["ego_collision"] = rate([r["collided"] for r in rows])
+    result["ego_collision"] = rate([r["collided"] for r in rows], samples, ci, seed)
     result["collision_categories"] = {
-        k: rate([r["category"] == k for r in rows]) for k in CATEGORIES
+        k: rate([r["category"] == k for r in rows], samples, ci, seed) for k in CATEGORIES
     }
-    result["at_fault_share"] = rate([r["at_fault"] for r in rows if r["collided"]])
-    result["time_divergence_over_20m"] = rate([r["max_time_divergence_m"] > 20 for r in rows])
+    result["at_fault_share"] = rate(
+        [r["at_fault"] for r in rows if r["collided"]], samples, ci, seed
+    )
+    result["time_divergence_over_20m"] = rate(
+        [r["max_time_divergence_m"] > 20 for r in rows], samples, ci, seed
+    )
     for key in ("max_time_divergence_m", "max_path_deviation_m"):
         d = [r[key] for r in rows if r.get(key) is not None]
         result[key] = (
