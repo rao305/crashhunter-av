@@ -13,7 +13,7 @@ FPS = 10
 EGO, ADV = "#4cd9ff", "#ffaf47"
 
 
-def panel(ax, rollout, title):
+def panel(ax, rollout, title, *, comparison=False):
     row, state, hit = rollout
     tr = state.sim_trajectory
     ego = np.argmax(state.object_metadata.is_sdc)
@@ -28,6 +28,10 @@ def panel(ax, rollout, title):
     event = f"collision at {collision} · {row['category']}" if row["collided"] else "no collision"
     ax.set_title(f"{title}   /   {event}", color="white", fontsize=13, pad=12)
     flags = f"at-fault {row['at_fault']}    realism penalty {row['realism_penalty']}"
+    if comparison:
+        flags = (
+            f"not-at-fault collision {row['not_at_fault_collision']}    at-fault {row['at_fault']}"
+        )
     label = ax.text(0.5, -0.05, "", transform=ax.transAxes, ha="center", color="white")
     colors = np.full(len(hit), "#9aadc1")
     colors[ego], colors[adv] = EGO, ADV
@@ -52,7 +56,7 @@ def panel(ax, rollout, title):
     return draw
 
 
-def render(left, right, path, seed, mismatch=False):
+def render(left, right, path, seed, mismatch=False, *, adversary_label=None, save=False):
     check_ffmpeg()
     fig = Figure(figsize=(2 * PANEL / 100, 7.2), dpi=100, facecolor="#091321")
     canvas = FigureCanvasAgg(fig)
@@ -62,14 +66,29 @@ def render(left, right, path, seed, mismatch=False):
     fig.text(0.88, 0.955, "■ adversary", color=ADV, fontsize=12)
     if mismatch:
         fig.text(0.5, 0.955, "MISMATCH", color="#ff5566", ha="center", weight="bold", fontsize=15)
-    title = "adversary" + (f" · stochastic seed {seed}" if seed else "")
+    suffix = f" · stochastic seed {seed}" if seed else ""
     a, b = fig.subplots(1, 2)
-    replay, trained = panel(a, left, "log replay"), panel(b, right, title)
+    if adversary_label is None:
+        draw_left = panel(a, left, "log replay")
+        draw_right = panel(b, right, "adversary" + suffix)
+    else:
+        heading = ("SAVE · " if save else "") + adversary_label + suffix
+        fig.text(
+            0.5,
+            0.955,
+            heading,
+            color="#69efa8" if save else "white",
+            ha="center",
+            weight="bold",
+            fontsize=14,
+        )
+        draw_left = panel(a, left, "BC", comparison=True)
+        draw_right = panel(b, right, "robust", comparison=True)
     frames = 1 + max(int(left[1].timestep), int(right[1].timestep))
     with imageio.get_writer(path, format="FFMPEG", fps=FPS, codec="libx264") as writer:
         for t in range(frames):
-            replay(t)
-            trained(t)
+            draw_left(t)
+            draw_right(t)
             canvas.draw()
             rgb = np.asarray(canvas.buffer_rgba())[:, :, :3]
             writer.append_data(rgb)
