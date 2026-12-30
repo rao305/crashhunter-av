@@ -9,14 +9,21 @@ class DataConfig:
     """Validation samples come exclusively from the held-out split."""
 
     num_train_scenarios: int = 10_000
-    num_val_scenarios: int = 1_000
+    num_val_scenarios: int = 2_000
     train_split: str = "training"
     val_split: str = "validation"
     val_seed: int = 42
-    max_num_objects: int = 32
+    max_num_objects: int = 128
     horizon: int = 80
     frequency_hz: int = 10
     data_path: str | None = None
+    root: str = "gs://waymo_open_dataset_motion_v_1_3_0"
+    training_path: str | None = None
+    validation_path: str | None = None
+    train_seed: int = 17
+    train_per_shard: int = 487
+    val_per_shard: int = 293
+    shard_margin: int = 1
 
 
 @dataclass(frozen=True)
@@ -35,12 +42,30 @@ class _Checkpoint:
 
 
 @dataclass(frozen=True)
+class IDMConfig:
+    desired_vel: float = 30.0
+    lookahead_m: int = 50
+    headway_m: int = 30
+    time_headway: float = 2.0
+    min_spacing: float = 2.0
+    max_accel: float = 2.0
+    comfortable_decel: float = 4.0
+
+
+@dataclass(frozen=True)
 class CP1PlannerConfig(_Checkpoint):
+    idm: IDMConfig = IDMConfig()
+    learning_rates: tuple[float, ...] = (1e-4, 3e-4)
     baseline: str = "idm"
-    bc_epochs: int = 10
-    batch_size: int = 128
-    lr: float = 0.0003
-    hidden_sizes: tuple[int, ...] = (128, 128)
+    bc_epochs: int = 40
+    dart_fraction: float = 0.5
+    sigma_lat: float = 0.5
+    sigma_yaw: float = 0.05
+    speed_noise: float = 0.1
+    batch_size: int = 4096
+    seed: int = 0
+    scene_batch: int = 8
+    hidden_sizes: tuple[int, ...] = (512, 512, 512)
 
 
 @dataclass(frozen=True)

@@ -1,25 +1,29 @@
-"""Check local GPU execution with a single test fixture."""
+"""Require a working CUDA backend before starting the pod pipeline."""
 
 import time
 
 import jax
+import jax.numpy as jnp
 
 
 def main():
     print("Devices", jax.devices())
-    backend = jax.default_backend()
-    print("Backend", backend)
-    if backend not in ("gpu", "cuda"):
+    if jax.default_backend() not in ("gpu", "cuda"):
         raise SystemExit("GPU smoke check requires a JAX GPU/CUDA backend")
+    value = jax.jit(lambda x: (x @ x).mean())(jnp.ones((1024, 1024)))
+    if float(value) != 1024:
+        raise SystemExit("GPU matrix product failed")
+    print("GPU matrix product passed")
 
     from crashhunter.env.rollout import rollout
     from crashhunter.eval.metrics import compute_metrics
     from crashhunter.fixtures.synthetic_scenes import make_scene
+    from crashhunter.planners.idm import ego_action
 
     state = jax.block_until_ready(make_scene("straight"))
     start = time.perf_counter()
-    final = jax.block_until_ready(rollout(state))
-    print(f"Fixture rollout including compilation took {time.perf_counter() - start:.3f} s")
+    final = jax.block_until_ready(rollout(state, planner=ego_action))
+    print(f"IDM fixture compile + run took {time.perf_counter() - start:.3f} s")
     flags = compute_metrics(final, int(state.timestep) + 1)
     print("Ego collision", flags["collision"], "off-road", flags["offroad"])
 

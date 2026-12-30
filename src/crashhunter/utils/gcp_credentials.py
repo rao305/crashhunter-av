@@ -1,13 +1,36 @@
 """Materialize pod credentials without logging their contents."""
 
+from __future__ import annotations
+
 import json
 import os
 import tempfile
 from pathlib import Path
 
+SOURCE = "GOOGLE_APPLICATION_CREDENTIALS_JSON"
+PROC_ENV = Path("/proc/1/environ")
 
-def setup_credentials() -> Path | None:
-    content = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS_JSON")
+
+def _source(proc_path):
+    if SOURCE in os.environ:
+        return os.environ[SOURCE]
+    try:
+        entries = Path(proc_path).read_bytes().split(b"\0")
+    except OSError:
+        return None
+    for entry in entries:
+        key, sep, value = entry.partition(b"=")
+        if sep and key == SOURCE.encode():
+            return os.fsdecode(value)
+    return None
+
+
+def has_credentials(proc_path=PROC_ENV) -> bool:
+    return bool(_source(proc_path))
+
+
+def setup_credentials(proc_path=PROC_ENV) -> Path | None:
+    content = _source(proc_path)
     if content is None:
         return None
     try:
