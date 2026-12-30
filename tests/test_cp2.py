@@ -94,6 +94,10 @@ def test_cache_eval(tmp_path, planner):
         assert result[k]["ego_collision"]["n"] == 2
         assert len(result[k]["collision_categories"]) == 4
         assert set(FLAGS) <= result[k]["scenarios"][0].keys()
+        row = result[k]["scenarios"][0]
+        assert row["log_drift"] == (row["max_path_deviation_m"] > CFG.drift_threshold_m)
+        assert "max_time_divergence_m" in row and "not_at_fault_collision" in row
+        assert result[k]["not_at_fault_collision"]["n"] == 2
     bank = tmp_path / "bank.npz"
     mine(result, trace, bank)
     assert json.loads(bank.with_suffix(".json").read_text())["count"] == 0
@@ -140,7 +144,7 @@ def test_pack(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GIT_COMMIT", "test")
     monkeypatch.setattr(cp2.subprocess, "check_output", lambda *a, **kw: "mock")
-    for key in ("PARAMS", "LOSSES", "TUNING", "RESULT", "BANK"):
+    for key in ("PARAMS", "LOSSES", "TUNING", "RESULT", "CALIBRATION", "BANK"):
         path = tmp_path / key
         path.touch()
         monkeypatch.setattr(cp2, key, path)
@@ -157,3 +161,4 @@ def test_pack(tmp_path, monkeypatch):
     with tarfile.open(archive) as tar:
         assert json.load(tar.extractfile("run_info.json"))["git_commit"] == "test"
         assert "cache/training/index.json" in tar.getnames()
+        assert any(name.endswith("CALIBRATION") for name in tar.getnames())

@@ -8,6 +8,8 @@ from waymax import datatypes as dt
 # Initial x, y, speed and heading for the two surrounding vehicles.
 SCENES = {
     "straight": [(32, 0, 10, 0), (-8, 4, 11, 0)],
+    # At reset (t=1 s) the faster neighbor is still 1 m behind the ego.
+    "passing": [(32, 0, 10, 0), (-18, 4, 19, 0)],
     "merge": [(38, 0, 10, 0), (-20, -6, 10, 0)],
     "intersection": [(34, 0, 10, 0), (45, -26, 10, np.pi / 2)],
 }
@@ -80,9 +82,14 @@ def make_scene(name: str, seed: int = 0, jitter: float = 0.0) -> dt.SimulatorSta
     rng = np.random.default_rng(seed)
     t = np.arange(STEPS) * 0.1
     tracks = []
-    for i, (x0, y0, v, angle) in enumerate([(0, 0, 10, 0), *SCENES[name]]):
+    ego_speed = 2 if name == "passing" else 10
+    for i, (x0, y0, v, angle) in enumerate([(0, 0, ego_speed, 0), *SCENES[name]]):
         offset, dv = rng.uniform(-jitter, jitter, 2)
         distance = offset + (v + dv) * t
+        if name == "passing" and i == 0:
+            # Keep the warmup at 2 m/s, then extend the route at up to 14 m/s.
+            elapsed = np.maximum(t - 1.1, 0)
+            distance += 2 * (elapsed**2 - np.maximum(elapsed - 3, 0) ** 2)
         x = x0 + distance * np.cos(angle)
         y = _ramp(x) if name == "merge" and i == 2 else y0 + distance * np.sin(angle)
         tracks.append((x, y))

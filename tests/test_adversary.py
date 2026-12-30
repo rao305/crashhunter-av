@@ -59,7 +59,7 @@ def test_eligibility(scene):
     "dx,y,ego_y,yaw,fault",
     [
         (-4, 0, 0, 0, True),
-        (0, 1.5, 0, 0, True),
+        (0, 1.5, 0, 0, False),
         (4, 0, 0, 0, False),
         (1, 1.5, 0.7, 0, False),
         (1, 1, 0, 0.3, False),

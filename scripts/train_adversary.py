@@ -17,7 +17,7 @@ RUNS = Path(__file__).resolve().parents[1] / "runs"
 def main():
     defaults = fixture_sanity_config()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scene", choices=SCENES, default="straight")
+    parser.add_argument("--scene", choices=SCENES, default="passing")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument(
         "--steps",

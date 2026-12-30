@@ -8,18 +8,18 @@ from crashhunter.train.ppo import evaluate, initialize, train
 
 
 @pytest.mark.slow
-def test_straight_learning():
+def test_passing_learning():
     c = fixture_sanity_config()
     n = 32
     total = faults = cut_ins = 0
     for seed in range(3):
         scenes = batch_scenes(
             *(
-                make_scene("straight", seed=100000 + 100 * seed + i, jitter=c.jitter)
+                make_scene("passing", seed=100000 + 100 * seed + i, jitter=c.jitter)
                 for i in range(n)
             )
         )
-        params, _ = train(c, "straight", seed)
+        params, _ = train(c, "passing", seed)
         outcome = evaluate(params, scenes, config=c)
         replay = int(evaluate("replay", scenes, config=c)["ego_collision"].sum())
         untrained = int(evaluate(initialize(seed), scenes, config=c)["ego_collision"].sum())
