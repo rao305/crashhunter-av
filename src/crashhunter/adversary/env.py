@@ -1,17 +1,18 @@
 """Unbatched Waymax transitions. Vectorize with jax.vmap."""
 
+from dataclasses import asdict
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-from waymax import config as wm
 from waymax import datatypes as dt
-from waymax import env
+from waymax.dynamics.abstract_dynamics import apply_trajectory_update_to_state
 
 from crashhunter.adversary import rewards
 from crashhunter.adversary.selection import local, select_adversary
 from crashhunter.config import CP2AdversaryConfig
-from crashhunter.planners.idm import MODEL, ego_action
+from crashhunter.features import MODEL
+from crashhunter.planners.idm import make_idm_planner
 
 DEFAULT_CONFIG = CP2AdversaryConfig()
 
@@ -79,23 +80,34 @@ def clip_action(action, speed):
     return jnp.array([a, jnp.clip(action[1], -limit, limit)])
 
 
-def step(s, action, config=DEFAULT_CONFIG, *, replay=False):
+def step(s, action, config=DEFAULT_CONFIG, *, replay=False, planner=None):
     scene, i = s.scene, s.index
-    control = ego_action(scene)
+    if planner is None:
+        planner = make_idm_planner(**asdict(config.idm))
+    current = scene.current_sim_trajectory
+    controlled = scene.object_metadata.is_sdc
+    update = getattr(planner, "dynamics", MODEL).compute_update(planner(scene), current)
     if not replay:
-        u = clip_action(action, scene.current_sim_trajectory.speed[i, 0])
-        control = control.replace(
-            data=control.data.at[i].set(u), valid=control.valid.at[i].set(True)
+        adversary = jnp.arange(scene.num_objects) == i
+        u = clip_action(action, current.speed[i, 0])
+        control = dt.Action(
+            data=jnp.broadcast_to(u, (scene.num_objects, 2)), valid=adversary[:, None]
         )
-    previous = scene
-    environment = env.BaseEnvironment(
-        MODEL,
-        wm.EnvironmentConfig(
-            max_num_objects=scene.num_objects,
-            controlled_object=wm.ObjectType.SDC if replay else wm.ObjectType.MODELED,
-        ),
+        bicycle = MODEL.compute_update(control, current)
+        update = jax.tree.map(lambda a, e: jnp.where(adversary[:, None], a, e), bicycle, update)
+        controlled = controlled | adversary
+
+    update.validate()
+    trajectory = apply_trajectory_update_to_state(
+        trajectory_update=update,
+        sim_trajectory=scene.sim_trajectory,
+        reference_trajectory=scene.log_trajectory,
+        is_controlled=controlled,
+        timestep=scene.timestep,
+        allow_object_injection=True,
     )
-    scene = environment.step(scene, control)
+    previous = scene
+    scene = scene.replace(sim_trajectory=trajectory, timestep=scene.timestep + 1)
     s = s._replace(scene=scene)
     e = jnp.argmax(scene.object_metadata.is_sdc)
     info = dict(

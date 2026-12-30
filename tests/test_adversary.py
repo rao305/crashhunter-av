@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from waymax import datatypes as dt
 
 from crashhunter.adversary import env, rewards
 from crashhunter.adversary.selection import select_adversary
@@ -148,7 +149,15 @@ def test_early_termination(scene):
     hit = place(scene, 2, 6, 0)
     outside = place(scene, 0, 10, -3)
     states, _ = jax.vmap(env.reset)(batch_scenes(hit, outside))
-    ns, _, reward, done, info = jax.jit(jax.vmap(env.step))(states, jnp.zeros((2, 2)))
+
+    # IDM projects back onto the log. Coast straight to keep the displaced ego off-road.
+    def coast(scene):
+        return dt.Action(
+            data=jnp.zeros((scene.num_objects, 2)), valid=scene.object_metadata.is_sdc[:, None]
+        )
+
+    advance = jax.vmap(lambda s: env.step(s, jnp.zeros(2), planner=coast))
+    ns, _, reward, done, info = jax.jit(advance)(states)
     assert done.all() and (ns.scene.timestep < ns.end).all()
     assert info["ego_collision"][0] and info["adversary_at_fault"][0] and reward[0] < 0
     assert info["ego_offroad"][1] and reward[1] > 0

@@ -92,6 +92,7 @@ class CP2AdversaryConfig(_Checkpoint):
     kinematic_infeasibility_penalty: float = 2
     adversary_offroad_penalty: float = 3
     log_drift_penalty: float = 0.1
+    idm: IDMConfig = IDMConfig()
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,9 @@ def to_dict(config):
 def fixture_sanity_config():
     """Small local PPO exercise."""
     return CP2AdversaryConfig(
+        # Give the adjacent vehicle time to pass and brake in four seconds.
+        # Keep the distant lead car outside the fixture IDM corridor.
+        idm=IDMConfig(desired_vel=6.0, lookahead_m=15, headway_m=0),
         num_envs=64,
         rollout_length=40,
         horizon=40,
