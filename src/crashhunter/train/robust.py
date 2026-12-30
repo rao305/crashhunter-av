@@ -12,6 +12,7 @@ import numpy as np
 from flax import serialization
 
 from crashhunter.adversary import cache, env, motion, rewards
+from crashhunter.eval import runner
 from crashhunter.eval.metrics import route_progress
 from crashhunter.features import WAYPOINTS, WIDTH, features
 from crashhunter.planners import bc, tracking
@@ -217,7 +218,7 @@ def iteration(state, reference, adversary, scenes, live, sources, key, c, a, mod
     )
 
 
-def fit(pool, bank, checkpoint, adversary, c, a, max_iterations=100000):
+def fit(pool, bank, checkpoint, adversary, c, a, max_iterations=100000, *, snapshots=None):
     start = time.monotonic()
     spec = checkpoint["spec"]
     model = bc.Policy(tuple(spec["hidden_sizes"]))
@@ -226,6 +227,7 @@ def fit(pool, bank, checkpoint, adversary, c, a, max_iterations=100000):
     key = jax.random.key(c.seed)
     rng = np.random.default_rng(c.seed)
     history = []
+    next_snapshot = c.select_every
     n = pool.shape[0]
     for i in range(max_iterations):
         if i and time.monotonic() - start >= c.train_seconds:
@@ -249,4 +251,78 @@ def fit(pool, bank, checkpoint, adversary, c, a, max_iterations=100000):
         )
         print(json.dumps(row, allow_nan=False), flush=True)
         history.append(row)
+        if snapshots is not None and c.select_every and row["seconds"] >= next_snapshot:
+            snapshots.append((row["seconds"], i + 1, jax.device_get(state.params)))
+            next_snapshot = (int(row["seconds"] / c.select_every) + 1) * c.select_every
+    if (
+        snapshots is not None
+        and c.select_every
+        and (not snapshots or snapshots[-1][1] != len(history))
+    ):
+        snapshots.append((history[-1]["seconds"], len(history), jax.device_get(state.params)))
     return state.params, dict(history=history, wall_seconds=time.monotonic() - start)
+
+
+def best_snapshot(rows, reference):
+    eligible = [
+        i
+        for i, r in enumerate(rows)
+        if r["collision"] <= reference["collision"] + 0.01
+        and r["offroad"] <= reference["offroad"] + 0.01
+        and r["progress"] >= reference["progress"] - 0.015
+    ]
+    if not eligible:
+        return max(range(len(rows)), key=lambda i: rows[i]["progress"])
+    return min(
+        eligible, key=lambda i: (rows[i]["attacked_not_at_fault_collision"], -rows[i]["progress"])
+    )
+
+
+def select(pool, snapshots, checkpoint, frozen, c, a):
+    """Score mean policies on disjoint training subsets, compiling once per mode."""
+    start = time.monotonic()
+    ids = np.random.default_rng(c.seed).permutation(pool.shape[0])
+    if len(ids) < 2:
+        raise ValueError("Selection needs at least two training scenes")
+    n = min(512, len(ids) - 1)
+    normal, attacked = ids[:n], ids[n : n + 256]
+
+    def score(scene, mean, adversary):
+        planner = bc.planner(dict(params=mean, spec=checkpoint["spec"]))
+        row = runner.simulate(scene, adversary, planner, a)
+        if adversary is None:
+            return {k: row[k] for k in ("collision", "offroad", "progress")}
+        return dict(attacked_not_at_fault_collision=row["collided"] & ~row["at_fault"])
+
+    run = jax.jit(jax.vmap(score, in_axes=(0, None, None)))
+
+    def metrics(mean, subset, params):
+        chunks = []
+        for offset in range(0, len(subset), a.num_envs):
+            part = subset[offset : offset + a.num_envs]
+            batch = cache.batch(pool, np.pad(part, (0, a.num_envs - len(part)), mode="edge"))
+            data = jax.device_get(run(batch, mean, params))
+            chunks.append({k: v[: len(part)] for k, v in data.items()})
+        return jax.tree.map(
+            lambda *values: float(np.mean(np.concatenate(values), dtype=float)), *chunks
+        )
+
+    reference = metrics(checkpoint["params"], normal, None)
+    rows = [
+        dict(
+            seconds=seconds,
+            iteration=i,
+            **metrics(p["mean"], normal, None),
+            **metrics(p["mean"], attacked, frozen),
+        )
+        for seconds, i, p in snapshots
+    ]
+    chosen = best_snapshot(rows, reference)
+    return snapshots[chosen][2], dict(
+        bc=reference,
+        snapshots=rows,
+        selected_iteration=rows[chosen]["iteration"],
+        normal_n=len(normal),
+        attacked_n=len(attacked),
+        wall_seconds=time.monotonic() - start,
+    )

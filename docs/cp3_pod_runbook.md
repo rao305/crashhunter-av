@@ -26,6 +26,21 @@ CP3_HOLDOUT_BANK_SHA256=$(awk '$2=="held_out_bank.json"{print $1}' ../SHA256SUMS
 
 Preflight verifies the optional ID file digest. Use the training pair and holdout list together to keep all 97 bank scenes out of the primary comparison.
 
+### Reserve rerun
+
+To hold out 60 of the 97 scenes, generate a fresh split before transfer. Use the training pair and holdout list as above. Keep the split JSON for audit.
+
+```bash
+uv run python scripts/split_cp3_bank.py "$INPUTS/cp2_bank_filtered.npz" \
+  --held-out-count 60 --split-output "$INPUTS/bank_split.json" --output "$INPUTS"
+```
+
+- Set `CP3_MINE_TRAIN=1` to mine on the same pod after cache and before training. Leave `CP3_TRAIN_BANK` unset to use the generated `mining/cp3_train_bank_filtered.npz`. The archive includes its sidecar and `mining/cp3_train_mining.json` with per-mode times and filter counts.
+- To reuse a mined bank, leave mining off and supply `CP3_TRAIN_BANK`, its adjacent JSON and `CP3_TRAIN_BANK_SHA256`. Both banks share the bank sampling fraction and live/replay setting.
+- Set `CP3_SELECT_EVERY=600` for snapshots at ten-minute intervals and at training end. Budget extra time for post-training scoring on disjoint training-cache subsets. The selected checkpoint drives retraining and evaluation. The archive retains `cp3_final.msgpack` and the selection table and timing in `cp3.losses.json`.
+
+Mining and selection default to zero. CPU fixture timings do not estimate pod cost.
+
 ## Launch
 
 On the pod compare SHA256SUMS with the local copy, then run the following in a persistent session with stdout forwarded to the container log. Replace the revision with the printed Git SHA. Arrange an external shutdown if no CP3 STAGE line appears within 15 minutes of startup.

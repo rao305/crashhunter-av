@@ -168,3 +168,21 @@ class ones:
     result = run("scripts/pod_run_cp3.sh", BC_CHECKPOINT_SHA256="wrong")
     assert result.returncode and "BC_CHECKPOINT SHA256 mismatch" in result.stdout
     assert not (tmp_path / "uv-called").exists()
+
+
+def test_cp3_mining(pod, tmp_path):
+    _, run = pod
+    script = "scripts/pod_run_cp3.sh"
+    (tmp_path / "extra.npz").write_bytes(b"mock")
+    result = run(
+        script, CP3_TRAIN_BANK="extra.npz", CP3_TRAIN_BANK_SHA256="bad", CP3_SELECT_EVERY="300"
+    )
+    assert "CP3_TRAIN_BANK SHA256 mismatch" in result.stdout
+    assert "CP3_SELECT_EVERY=300" in result.stdout
+    body = (tmp_path / script).read_text()
+    assert (
+        body.index("stage 5-cache")
+        < body.index("unset GOOGLE_APPLICATION_CREDENTIALS_JSON")
+        < body.index("stage 5b-mine")
+        < body.index("stage 6-train")
+    )

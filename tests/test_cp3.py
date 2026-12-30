@@ -244,6 +244,11 @@ def test_pack(tmp_path, monkeypatch):
         cp3.EGO.with_suffix(".losses.json"),
         cp3.ADV.with_suffix(".losses.json"),
     ]
+    monkeypatch.setenv("CP3_MINE_TRAIN", "1")
+    monkeypatch.setenv("CP3_SELECT_EVERY", "120")
+    paths.extend(
+        [cp3.TRAIN_BANK, cp3.TRAIN_BANK.with_suffix(".json"), cp3.MINING_REPORT, cp3.FINAL]
+    )
     for path in paths:
         path.parent.mkdir(exist_ok=True)
         path.touch()
@@ -458,3 +463,193 @@ def test_overrides(monkeypatch):
         with pytest.raises(ValueError, match=name):
             run_config()
         monkeypatch.setenv(name, str(values[key]))
+
+
+def test_selection(checkpoint):
+    base = dict(collision=0.1, offroad=0.1, progress=0.8)
+
+    def row(progress, attacked, **kw):
+        return {**base, "progress": progress, "attacked_not_at_fault_collision": attacked, **kw}
+
+    rejected = [row(0.9, 0, collision=0.111), row(0.91, 0, offroad=0.111), row(0.784, 0)]
+    assert robust.best_snapshot(rejected, base) == 1
+    assert (
+        robust.best_snapshot(rejected + [row(0.8, 0.2), row(0.81, 0.2), row(0.95, 0.3)], base) == 4
+    )
+    scene = make_scene("straight")
+    pool = jax.device_get(batch_scenes(scene, scene))
+    params = robust.initialize(checkpoint, C)
+    chosen, stats = robust.select(pool, [(1.0, 1, params)], checkpoint, ppo.initialize(0), C, A)
+    assert chosen is params and stats["selected_iteration"] == 1
+    assert stats["bc"]["progress"] == stats["snapshots"][0]["progress"]
+
+
+def test_reserve_split(tmp_path):
+    import runpy
+
+    script = runpy.run_path("scripts/split_cp3_bank.py")
+    ids = list("abcdefghij")
+    arrays = dict(
+        scenario_id=np.array(ids),
+        category=np.array(list("aaaaaaabbb")),
+        first_collision_step=np.array([11] * 5 + [21] * 5),
+    )
+    bank = tmp_path / "bank.npz"
+    np.savez(bank, **arrays)
+    bank.with_suffix(".json").write_text(
+        json.dumps(dict(entries=[dict(scenario_id=i) for i in ids]))
+    )
+    out = tmp_path / "split.json"
+    script["split_bank"](bank, None, tmp_path, 4, out)
+    split = json.loads(out.read_text())
+    assert split == script["stratify"]({k: v[::-1] for k, v in arrays.items()}, 4)
+    held = set(split["held_out_bank"])
+    assert sorted(split["train"] + split["held_out_bank"]) == ids
+    assert [len(held & set(g)) for g in ("abcde", "fg", "hij")] == [2, 1, 1]
+
+
+def test_reserve_bank(tmp_path, monkeypatch, checkpoint):
+    from types import SimpleNamespace
+
+    from flax import serialization
+
+    from crashhunter.pipelines import cp3
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CP3_ADV_RETRAIN_SECONDS", "0")
+    monkeypatch.setenv("CP3_BANK_LIVE", "1")
+    for key, path in dict(
+        BC_CHECKPOINT="bc",
+        ADV_CHECKPOINT="adv",
+        CP3_BANK="val.npz",
+        CP3_TRAIN_BANK="extra.npz",
+        CP3_HOLDOUT_BANK="held.json",
+    ).items():
+        monkeypatch.setenv(key, path)
+    (tmp_path / "held.json").write_text('["h"]')
+    (tmp_path / "bc").touch()
+    (tmp_path / "adv").write_bytes(serialization.to_bytes({}))
+    monkeypatch.setattr(bc, "load", lambda p: checkpoint)
+
+    def index(root, split, *args):
+        names = "vh" if split == "validation" else "t"
+        return dict(
+            manifest_sha256=split,
+            entries=[dict(candidate=True, scenario_id=k, adversary_index=2) for k in names],
+        )
+
+    monkeypatch.setattr(cp3, "index_for", index)
+    scene = jax.device_get(make_scene("straight"))
+    monkeypatch.setattr(cp3.cache, "load", lambda *args: None)
+
+    def selected(directory, index, lookup):
+        name = "t" if directory.name == "training" else "v"
+        assert name in lookup
+        yield name, scene
+
+    monkeypatch.setattr(cp3.cache, "selected", selected)
+
+    def bank(path, names):
+        np.savez(
+            path,
+            scenario_id=list(names),
+            realism_penalty=np.zeros(len(names), bool),
+            adversary_id=[2],
+            adversary_index=[2],
+        )
+        path.with_suffix(".json").write_text(
+            json.dumps(dict(entries=[dict(scenario_id=k) for k in names]))
+        )
+
+    bank(tmp_path / "val.npz", "v")
+    for names in ("v", "h", "tt"):
+        bank(tmp_path / "extra.npz", names)
+        with pytest.raises(ValueError, match="overlaps|unique"):
+            cp3.run(SimpleNamespace(stage="train"))
+    bank(tmp_path / "extra.npz", "t")
+
+    def fit(pool, bank, *args, **kwargs):
+        assert bank.shape == (2,)
+        return robust.initialize(checkpoint, C), dict(wall_seconds=1)
+
+    monkeypatch.setattr(robust, "fit", fit)
+    cp3.run(SimpleNamespace(stage="train"))
+    calls = []
+    monkeypatch.setattr(cp3.runner, "evaluate", lambda *args: calls.append(args))
+    cp3.run(SimpleNamespace(stage="eval"))
+    args = calls[0]
+    assert args[2] == {"v"} and args[-1] == {"h"}
+    assert args[8]["train_bank_scenes"] == 1 and "CP3_TRAIN_BANK" in args[8]["input_sha256"]
+
+
+def test_training_mine(tmp_path, monkeypatch, checkpoint):
+    from flax import serialization
+
+    from crashhunter.pipelines import cp3
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError, match="training cache"):
+        cp3.mine_training(tmp_path, A)
+    scene = make_scene("straight")
+    cp3.cache.build([(k, scene) for k in "abc"], tmp_path / "training", "mock")
+    monkeypatch.setattr(
+        cp3, "load_manifest", lambda *args: dict(sha256="mock", count=3, scenario_ids=list("abc"))
+    )
+    monkeypatch.setenv("BC_CHECKPOINT", "bc")
+    monkeypatch.setattr(bc, "load", lambda path: checkpoint)
+    monkeypatch.setenv("ADV_CHECKPOINT", "adv")
+    (tmp_path / "adv").write_bytes(serialization.to_bytes({}))
+
+    def rollouts(params, pool, entries, a, planner, trace):
+        tracks = {
+            f"{prefix}_{field}": np.ones((3, 3), bool if field == "valid" else float)
+            for prefix in ("adversary", "ego")
+            for field in cp3.adversary.FIELDS
+        }
+        np.savez(trace, scenario_id=list("abc"), actions=np.zeros((3, 2, 2)), **tracks)
+        for mode, hits in (("trained", "abc"), ("replay", "b")):
+            rows = [
+                dict(
+                    scenario_id=k,
+                    adversary_index=2,
+                    adversary_id=2,
+                    collided=k in hits,
+                    first_collision_step=11,
+                    category="side",
+                    realism_penalty=k == "c",
+                    at_fault=False,
+                    adversary_offroad=False,
+                    kinematic_infeasible=False,
+                    log_drift=k == "c",
+                )
+                for k in "abc"
+            ]
+            yield mode, rows, 6, 1.0
+
+    monkeypatch.setattr(cp3.adversary, "paired_rollouts", rollouts)
+    cp3.mine_training(tmp_path, A)
+    report = json.loads(cp3.MINING_REPORT.read_text())
+    assert report["mined_candidates"] == 2 and report["excluded"]["log_drift"] == 1
+    assert cp3.filtered_bank(cp3.TRAIN_BANK)[0] == {"a"}
+
+
+def test_snapshot_interval(monkeypatch, checkpoint):
+    from types import SimpleNamespace
+
+    pool = jax.device_get(batch_scenes(make_scene("straight")))
+    monkeypatch.setattr(robust, "iteration", lambda state, *args: (state, {}))
+    for interval, expected in ((0, []), (3, [2, 3])):
+        ticks = iter([0, 1, 1, 3, 3, 4, 4])
+        monkeypatch.setattr(robust, "time", SimpleNamespace(monotonic=ticks.__next__))
+        snapshots = []
+        robust.fit(
+            pool,
+            pool,
+            checkpoint,
+            None,
+            replace(C, select_every=interval),
+            A,
+            3,
+            snapshots=snapshots,
+        )
+        assert [i for _, i, _ in snapshots] == expected

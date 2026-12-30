@@ -173,6 +173,7 @@ class Tolerance:
 class CP3Config(_Checkpoint):
     tolerance: Tolerance = Tolerance()
     train_seconds: int = 5400
+    select_every: float = 0.0
     adv_retrain_seconds: int = 2400
     seed: int = 0
     bootstrap_samples: int = 1000

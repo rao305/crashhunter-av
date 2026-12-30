@@ -137,11 +137,10 @@ def scenario_row(data, name):
     return row
 
 
-def evaluate(params, pool, entries, c, planner, meta, output, trace_path):
-    start = time.monotonic()
-    result = dict(meta=meta)
-    steps = 0
+def paired_rollouts(params, pool, entries, c, planner, trace_path):
     for mode in ("trained", "replay"):
+        steps = 0
+        started = time.monotonic()
         rows = []
         chunks = []
         for offset in range(0, len(entries), c.num_envs):
@@ -164,6 +163,15 @@ def evaluate(params, pool, entries, c, planner, meta, output, trace_path):
                 scenario_id=np.array([r["scenario_id"] for r in rows]),
                 **jax.tree.map(lambda *x: np.concatenate(x), *chunks),
             )
+        yield mode, rows, steps, time.monotonic() - started
+
+
+def evaluate(params, pool, entries, c, planner, meta, output, trace_path):
+    start = time.monotonic()
+    result = dict(meta=meta)
+    steps = 0
+    for mode, rows, count, _ in paired_rollouts(params, pool, entries, c, planner, trace_path):
+        steps += count
         result[mode] = dict(**summary(rows), scenarios=rows)
     elapsed = time.monotonic() - start
     meta.update(eval_wall_seconds=elapsed, steps_per_second=steps / elapsed)
