@@ -83,7 +83,7 @@ def test_cp2_scripts(tmp_path):
     import hashlib
 
     finish = Path("scripts/pod_finish.sh")
-    for script in (finish, Path("scripts/pod_run_cp2.sh")):
+    for script in (finish, Path("scripts/pod_run_cp2.sh"), Path("scripts/pod_render_cp2.sh")):
         subprocess.run(["bash", "-n", script], check=True)
         if shutil.which("shellcheck"):
             subprocess.run(["shellcheck", script], check=True)
