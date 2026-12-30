@@ -4,6 +4,7 @@ import os
 
 os.environ["JAX_PLATFORMS"] = "cpu"
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+import argparse
 import hashlib
 import json
 import math
@@ -16,10 +17,12 @@ import jax.numpy as jnp
 import numpy as np
 from flax import serialization
 
+from crashhunter.config import CP3Config, cp2_real_config
 from crashhunter.eval.cp2_bank import read_bank
 from crashhunter.eval.metrics import write_metrics_json
-from crashhunter.fixtures.synthetic_scenes import SCENES, make_scene
-from crashhunter.planners import bc
+from crashhunter.features import STRIDE, WAYPOINTS
+from crashhunter.fixtures.synthetic_scenes import SCENES, batch_scenes, make_scene
+from crashhunter.planners import bc, tracking
 from crashhunter.train import ppo, robust
 
 ROOT = Path("/workspace/crashhunter-artifacts")
@@ -309,6 +312,84 @@ def comparisons(stats, c):
     )
 
 
+def exploration():
+    """Offline paired fixture checks only. No training or artifact writes."""
+    checkpoint = bc.load(ROOT / "cp1-run3/checkpoints/cp1.msgpack")
+    spec = checkpoint["spec"]
+    tracker = tracking.Tracker(**spec["tracker"])
+    model = bc.Policy(tuple(spec["hidden_sizes"]))
+    noise = jax.random.normal(jax.random.key(0), (2000, WAYPOINTS, 2))
+    commands = jax.jit(jax.vmap(lambda p, v: tracking.control(p, v, tracker), (0, None)))
+    print("speed sigma mean_bias p95_bias stop_fraction accel abs_curvature")
+    for speed in (0, 1, 2, 5, 10, 15):
+        mean = jnp.arange(1, WAYPOINTS + 1)[:, None] * jnp.array([speed * STRIDE / 10, 0])
+        for sigma in (0, 0.05, 0.1, 0.2, 0.3):
+            points = mean + sigma * noise
+            segments = jnp.diff(points[:, : 10 // STRIDE], axis=1, prepend=0)
+            target = jnp.linalg.norm(segments, axis=2).sum(1)
+            accel, curvature = commands(points, float(speed)).T
+            bias = target - speed
+            print(
+                speed,
+                sigma,
+                float(bias.mean()),
+                np.percentile(bias, 95),
+                float((target < tracker.stop_speed).mean()),
+                float(accel.mean()),
+                float(abs(curvature).mean()),
+            )
+
+    c, a = CP3Config(increment_actions=False, sigma0=0.3), cp2_real_config()
+    fixed = CP3Config()
+    stopped = jax.vmap(lambda z: robust.waypoints(z, fixed))(fixed.sigma0 * noise)
+    accel = commands(stopped, 0.0)[:, 0]
+    print("default stopped mean accel, stop fraction", accel.mean(), (accel == 0).mean())
+    params = robust.initialize(checkpoint, c)
+    adversary = jax.tree.map(jnp.zeros_like, ppo.initialize(0))
+    # The stock fixtures have no stationary queue. Keep this stress case separate.
+    straight = make_scene("straight")
+
+    def queue(tr):
+        return tr.replace(x=tr.x.at[0].set(0).at[1].set(8), vel_x=tr.vel_x.at[:2].set(0))
+
+    stopped_scene = straight.replace(
+        log_trajectory=queue(straight.log_trajectory),
+        sim_trajectory=queue(straight.sim_trajectory),
+    )
+    scenes = batch_scenes(*(make_scene(name) for name in SCENES), stopped_scene)
+
+    def trial(scene, key, live, sigma, config):
+        actor = dict(params, log_std=jnp.full_like(params["log_std"], jnp.log(sigma)))
+        _, parts = robust.episode(actor, adversary, scene, live, key, config, a, model, tracker)
+        return jnp.array(
+            [parts[k].any() for k in ("collision_not_at_fault", "collision_at_fault", "offroad")]
+        )
+
+    run = jax.jit(jax.vmap(trial, (0, 0, None, None, None)), static_argnums=4)
+    print("live sigma penalized_collision fault_collision offroad")
+    for live in (False, True):
+        for sigma in (0.001, 0.05, 0.1, 0.3, None):
+            config = fixed if sigma is None else c
+            events = [
+                run(
+                    scenes,
+                    jax.random.split(jax.random.key(seed), len(SCENES) + 1),
+                    live,
+                    sigma or config.sigma0,
+                    config,
+                )
+                for seed in range(16)
+            ]
+            rates = np.asarray(events)
+            print(
+                live,
+                sigma or "default",
+                rates[:, :-1].mean(axis=(0, 1)),
+                "queue",
+                rates[:, -1].mean(axis=0),
+            )
+
+
 def main():
     losses = json.loads((RUN / "checkpoints/cp3.losses.json").read_text())
     target = losses["target"]
@@ -381,4 +462,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exploration", action="store_true")
+    if parser.parse_args().exploration:
+        exploration()
+    else:
+        main()

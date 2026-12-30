@@ -329,3 +329,25 @@ def test_collision_termination(checkpoint):
         else:
             assert float(parts["collision_not_at_fault"].sum()) == 1.0
             assert float(parts["collision_at_fault"].sum()) == 0.0
+
+
+def test_stopped_exploration(checkpoint):
+    params = robust.initialize(checkpoint, C)
+    mean = robust.action_mean(jnp.zeros((10, 2)), C)
+    noise = jax.random.normal(jax.random.key(0), (2000, mean.size))
+    samples = mean + jnp.exp(params["log_std"]) * noise
+    accel = jax.vmap(lambda z: tracking.control(robust.waypoints(z, C), 0.0)[0])(samples)
+    assert accel.mean() < 0.01
+    assert (accel == 0).mean() > 0.98
+
+
+def test_deterministic_bc_control(checkpoint):
+    scene = make_scene("straight")
+    params = robust.initialize(checkpoint, C)
+    planner = bc.planner(robust.policy(params, checkpoint["spec"]))
+    expected = tracking.control(bc.predictor(checkpoint)(features(scene)), 10.0)
+    np.testing.assert_array_equal(planner(scene).data[0], expected)
+    # One metre per waypoint implies a 5 m/s target, with zero steering.
+    points = jnp.stack((jnp.arange(1, 11), jnp.zeros(10)), axis=1)
+    np.testing.assert_array_equal(tracking.control(points, 4.0), [2.0, 0.0])
+    np.testing.assert_array_equal(robust.waypoints(robust.action_mean(points, C), C), points)

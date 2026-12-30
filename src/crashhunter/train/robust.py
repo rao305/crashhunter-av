@@ -99,18 +99,30 @@ def terms(scene, start, previous, info, c):
     )
 
 
+def action_mean(points, c):
+    """Gaussian coordinates shared by rollout, PPO and the frozen BC reference."""
+    if c.increment_actions:
+        points = jnp.diff(points, axis=-2, prepend=0)
+    return points.reshape((*points.shape[:-2], -1))
+
+
+def waypoints(z, c):
+    points = z.reshape(WAYPOINTS, 2)
+    return jnp.cumsum(points, axis=0) if c.increment_actions else points
+
+
 def episode(params, adversary, scene, live, key, c, a, model, tracker):
     state, obs = env.reset(scene, a)
 
     def step(carry, k):
         state, obs, held, previous, done = carry
         x = features(state.scene)
-        mean = model.apply({"params": params["mean"]}, x).ravel()
+        mean = action_mean(model.apply({"params": params["mean"]}, x), c)
         ls = params["log_std"]
         z = mean + jnp.exp(ls) * jax.random.normal(k, mean.shape)
 
         def planner(scene):
-            return tracking.action(scene, z.reshape(WAYPOINTS, 2), tracker)
+            return tracking.action(scene, waypoints(z, c), tracker)
 
         held = jnp.where(
             (state.scene.timestep - state.start) % a.decision_interval == 0,
@@ -154,10 +166,10 @@ def iteration(state, reference, adversary, scenes, live, key, c, a, model, track
     )(scenes, live, jax.random.split(roll, c.num_envs))
     batch = jax.tree.map(lambda x: x.reshape((-1, *x.shape[2:])), ppo.advantages(data, c))
     n = batch["mask"].size
-    batch["reference"] = model.apply({"params": reference}, batch["obs"]).reshape(n, -1)
+    batch["reference"] = action_mean(model.apply({"params": reference}, batch["obs"]), c)
 
     def loss(params, b):
-        mean = model.apply({"params": params["mean"]}, b["obs"]).reshape(b["z"].shape)
+        mean = action_mean(model.apply({"params": params["mean"]}, b["obs"]), c)
         ls = params["log_std"]
         ratio = jnp.exp(ppo.log_prob(b["z"], mean, ls) - b["logp"])
 
