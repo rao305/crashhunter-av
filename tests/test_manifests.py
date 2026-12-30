@@ -89,3 +89,16 @@ def test_mock_loader(tmp_path, monkeypatch):
         writer.write(record("b"))
     with pytest.raises(ValueError, match="Missing"):
         list(scenes("training", path, cfg))
+
+
+def test_pod_manifests():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "manifests"
+    if not all((root / f"{split}.json").exists() for split in ("training", "validation")):
+        pytest.skip("Pod manifests absent")
+    train = load_manifest(root / "training.json", "training")
+    val = load_manifest(root / "validation.json", "validation")
+    assert train["sha256"].startswith("51249c24") and train["count"] == 10000
+    assert val["sha256"].startswith("43c9c814") and val["count"] == 2000
+    assert set(train["scenario_ids"]).isdisjoint(val["scenario_ids"])
