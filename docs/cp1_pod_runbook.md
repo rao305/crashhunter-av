@@ -14,7 +14,7 @@ From the cloned repository root run
 bash scripts/pod_run_cp1.sh
 ```
 
-When deploying a Git archive, pass `GIT_COMMIT=<source-sha>` before the launch command, replacing the placeholder with the revision used to build the archive. Evaluation `git_commit` and run info `git_sha` use the override, then `git rev-parse HEAD`, then null.
+When deploying a Git archive, pass `GIT_COMMIT=<source-sha>` before the launch command, replacing the placeholder with the revision used to build the archive. Evaluation `meta.git_commit` and run info `git_commit` use the override, then `git rev-parse HEAD`, then null.
 
 The launcher requires Python 3, Git, curl and standard Ubuntu shell tools. It installs uv if missing, syncs the frozen Python 3.11 environment, adds CUDA 12 support for the locked JAX version and uses the locked TensorFlow wheel's built-in GCS support. It stops on failure. Inspect `logs/pod_cp1_<timestamp>.log` for the last stage. The credentials stage checks secret presence, JSON syntax and filesystem registration. It checks the first shard of each split with `tf.io.gfile.exists`, logging only the shard path and boolean result. A failed check stops the run before manifest generation.
 
@@ -22,26 +22,38 @@ The default root is `gs://waymo_open_dataset_motion_v_1_3_0`. Set `WOMD_ROOT` to
 
 ## Planning estimates
 
-Budget **12–15 minutes** on an RTX A6000 with both manifests in place and comparable streaming throughput. Allow about **18–21 minutes** if regenerating them. These estimates exclude provisioning. The first run took 950 s. Subtract 363 s for the manifest scan, add 114 s for the second learning rate and replace the previous 77 s evaluation with an estimated 100–200 s including diagnostics. That gives 724–824 s before rounding and startup variation. The new evaluation time is unmeasured.
+Budget **20–25 minutes** (1,193–1,453 s) with existing manifests, excluding provisioning. These are projections for a 4090 at comparable throughput using the A5000 run 2 timing of 564 s as a reference. No GPU speedup assumed.
 
-| Stage | Rerun budget |
-| --- | --- |
-| Install, smoke, credentials | 51 + 19 + 7 s |
-| Manifests | Local validation and process startup, or about 363 s to regenerate |
-| Cache | 317 s |
-| BC sweep | 2 × 114 s |
-| Evaluation | 100–200 s |
-| Preflight and archive | Allow extra seconds for local checks and compression |
+| Stage | Run 2 seconds | Projected seconds |
+| --- | ---: | ---: |
+| Install | 28 | 28 |
+| Smoke | 28 | 28 |
+| Credentials | 9 | 9 |
+| Manifests | 7 | 7 |
+| Cache | 268 | 540–600 |
+| BC sweep | 146 | 470–600 |
+| Evaluation | 76 | 110–180 |
+| Pack | 1 | 1 |
+
+Stage times are rounded independently. Cache extraction roughly doubles with DART plus waypoint labels, with one streaming pass. For the same two rates, 146 × (40/25) × (1.52M/760k) ≈ 467 s before allowance for the larger head and masked loss. Even twice the upper training estimate fits within an hour. Evaluation adds logged-state feature extraction, inference and drift diagnostics. Allow roughly six extra minutes for manifest regeneration.
 
 Manifest generation reads the chosen shards once for IDs (12–24 GB). Cache construction reads the selected training shards again (10–21 GB), and evaluation rereads the validation shards (about 2–4 GB). Budget roughly 24–49 GB of streaming on a first run. The last shard of each split may be read only in part during manifest generation.
 
-Preflight requires 30 GiB free. Reserve 15–25 GiB for environment, downloads and build caches. The float16 cache needs up to 800,000 × 1,036 × 2 bytes (about 1.55 GiB) plus headers. Training briefly uses twice that much host RAM to combine shards. Allow several GiB for temporary files and logs. TFRecords stream directly. The cache defaults to `/workspace/cache/cp1` and can be moved with `CP1_CACHE`.
+Preflight requires 30 GiB free. Reserve 15–25 GiB for environment, downloads and build caches. The float16 cache needs up to 1,600,000 × 1,067 × 2 bytes (about 3.18 GiB for 1,036 inputs, 20 coordinates, ten masks and one weight) plus headers. Training briefly uses up to 6.4 GiB of host RAM for arrays to combine shards. Allow several GiB for temporary files and logs. TFRecords stream directly. The cache defaults to `/workspace/cache/cp1` and can be moved with `CP1_CACHE`.
 
 ## Check the rerun
 
-Use both reviewed manifests in `manifests/`. Rebuild the cache and checkpoint together. Old targets and weights use different units. Each learning rate (1e-4 and 3e-4) gets 25 epochs with the same seed, shuffled training order and held-out 5% of cache batches. Compare `runs[].epochs` and `selected` in the losses file. Selection minimizes validation MSE over all epochs and rates. The archive includes the winning checkpoint and both histories.
+Use both reviewed manifests in `manifests/`. Rebuild the cache and checkpoint together. Old targets and weights use different units. Each learning rate (1e-4 and 3e-4) gets 40 configurable epochs with cosine decay with the same seed, shuffled training order and held-out 5% of cache batches. Compare `runs[].epochs` and `selected` in the losses file. Selection minimizes clean held-out waypoint ADE over all epochs and rates. The archive includes the winning checkpoint and both histories.
 
-BC divides acceleration by 2 m/s² (IDM's normal acceleration scale) and curvature by 0.03 m⁻¹ (roughly a 33 m turn radius). A 0.01 m⁻¹ error therefore contributes ten times as much normalized residual as with the bicycle limit. The linear head can represent tighter turns. The checkpoint supplies both scales at inference. Bicycle dynamics clips to ±6 m/s² and ±0.3 m⁻¹ at 0.1 s intervals. Pairs below 1 m/s at either endpoint are omitted because curvature depends on heading change divided by short travel distance. This reduces supervision for stopping and restarting. Compare losses only within the new convention.
+IDM is a kinematics-free reference baseline. Waymax StateDynamics moves pose-to-pose without bicycle limits. CP2 and CP3 will attack and harden BC/PPO under Waymax InvertibleBicycleModel. The CP1 BC acceptance targets are off-road ≤ 10% and collision ≤ 15% on the same 2,000 validation scenarios.
+
+BC replans at 10 Hz. A three-layer 512-unit LayerNorm/GELU MLP predicts ten ego-frame (forward, left) waypoints in metres at 0.2 s intervals through 2 s. Training uses masked coordinate Huber loss (1 m transition), averaged over valid points per sample. Samples below 1 m/s retain weight 0.25. The pure pursuit tracker interpolates at 0.8 s of travel clipped to 3–15 m and uses twice the lateral offset divided by squared chord length (3 m floor). Speed P-control with gain 2 targets path length through 1 s in m/s and brakes to rest below a target of 0.2 m/s. Controls are clipped to ±6 m/s² and ±0.3 m⁻¹.
+
+Features include ten ego frames, 16 neighbours and 128 map points. Divide positions by 30 m, velocities by 15 m/s (relative for neighbours), dimensions by 5 m and map type IDs by 20. Relative heading cosine and sine, rotated map directions and validity flags are unscaled. Sixteen spatial route points every 2 m and the logged position 3 s ahead (last valid frame up to that time) provide privileged route and goal conditioning like Waymax route conditioning. The timed goal conveys information about future pace.
+
+Seeded DART augmentation adds one perturbed copy per clean sample by default. The ego history rotates and scales about the current centre with matching velocities and shifts laterally. Lateral and heading noise are Gaussian with standard deviations 0.5 m and 0.05 rad. Speed changes uniformly by up to ±10%. Recomputed features and unchanged logged future positions in the displaced frame teach immediate correction. Set `CP1PlannerConfig.dart_fraction` from 0 to 0.5 for the expected noisy share. Clean and noisy copies stay in the same split.
+
+Each planner has per-scenario and summary `drift` at `1s`, `2s` and `4s` after frame 10 for jointly valid frames. `position_m` is Euclidean error and `lateral_m` is signed along logged ego left. `planners.bc.open_loop` pools logged-state predictions across validation steps. `ade_m` averages available valid points per prediction, `fde_m` requires the 2 s endpoint, and `accel_mae_m_s2` and `curvature_mae_per_m` measure absolute first-command errors against valid Waymax inverse controls. Summaries include n, mean, p25, median, p75 and p90. The offline analyzer prints drift and quartiles for first failure frames and maximum off-road distances when available.
 
 IDM uses the Waymax free-road target of 30 m/s, 2 s time headway, 2 m spacing, 2 m/s² acceleration and 4 m/s² comfortable deceleration. The ego-only implementation checks the first occupied metre along 50 m of logged route plus 30 m extra, extending along the last tangent if needed. It checks current boxes and cannot anticipate a future cut-in. StateDynamics follows the interpolated route and stops at its end, which can produce abrupt stops. Inspect `meta.configs.idm` for settings.
 
@@ -63,4 +75,4 @@ sha256sum crashhunter_cp1_artifacts.tar.gz
 tar -tzf crashhunter_cp1_artifacts.tar.gz
 ```
 
-Compare the digest with the launcher's final SHA-256. Verify the results JSON, best-validation BC msgpack, per-epoch train and validation MSE in `checkpoints/cp1.losses.json`, current log, both manifests and `run_info.json` with Git revision, package freeze, GPU information and timings. Archive timing covers packing through the metadata snapshot. The terminal shows final elapsed time and checksum. Keep artifacts private and copy only the two reviewed manifest JSON files back into the repository for the first manifest commit. Terminating the pod destroys local files.
+Compare the digest with the launcher's final SHA-256. Verify the results JSON, best-validation BC msgpack, per-epoch train Huber loss and validation ADE in `checkpoints/cp1.losses.json`, current log, both manifests and `run_info.json` with Git revision, package freeze, GPU information and timings. Archive timing covers packing through the metadata snapshot. The terminal shows final elapsed time and checksum. Keep artifacts private and copy only the two reviewed manifest JSON files back into the repository for the first manifest commit. Terminating the pod destroys local files.
