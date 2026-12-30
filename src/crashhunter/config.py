@@ -57,7 +57,11 @@ class CP1PlannerConfig(_Checkpoint):
     idm: IDMConfig = IDMConfig()
     learning_rates: tuple[float, ...] = (1e-4, 3e-4)
     baseline: str = "idm"
-    bc_epochs: int = 25
+    bc_epochs: int = 40
+    dart_fraction: float = 0.5
+    sigma_lat: float = 0.5
+    sigma_yaw: float = 0.05
+    speed_noise: float = 0.1
     batch_size: int = 4096
     seed: int = 0
     scene_batch: int = 8

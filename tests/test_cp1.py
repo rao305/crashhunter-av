@@ -10,7 +10,7 @@ from crashhunter.config import CP1PlannerConfig, DataConfig
 from crashhunter.env.rollout import rollout
 from crashhunter.eval.baselines import evaluate
 from crashhunter.eval.metrics import progression
-from crashhunter.features import SCALE, WIDTH, expert, features
+from crashhunter.features import MODEL, WIDTH, examples, features, future, perturb
 from crashhunter.fixtures.synthetic_scenes import make_scene
 from crashhunter.planners import bc
 
@@ -52,10 +52,10 @@ def test_projection_and_inverse():
     assert float(progression(state.replace(sim_trajectory=moved))) == pytest.approx(0.25)
 
     def teacher(s):
-        data, valid = expert(s, s.timestep)
+        a = MODEL.inverse(s.log_trajectory, s.object_metadata, s.timestep)
         mask = s.object_metadata.is_sdc[:, None]
 
-        return datatypes.Action(data=jnp.where(mask, data * SCALE, 0), valid=mask & valid)
+        return datatypes.Action(data=jnp.where(mask, a.data, 0), valid=mask & a.valid)
 
     # Construct a dynamically feasible log with nonzero acceleration and curvature.
     def turn(s):
@@ -78,18 +78,26 @@ def test_bc(tmp_path):
     scenes = [("example", scene)]
     bc.build_cache(scenes + [("other", make_scene("merge"))], tmp_path, CFG)
     batch = np.load(tmp_path / "0.npy").astype(np.float32)
-    assert batch.shape == (3, WIDTH + 2)
+    assert batch.shape == (3, WIDTH + 31)
+    noisy = np.load(tmp_path / "0-dart.npy")
+    assert noisy.dtype == np.float16 and not np.array_equal(noisy, batch)
+    bc.build_cache(scenes, tmp_path / "repeat", CFG)
+    np.testing.assert_array_equal(noisy, np.load(tmp_path / "repeat/0-dart.npy"))
     state = bc.initialize(CFG, 20)
     losses = []
     for _ in range(16):
-        state, loss = bc.train_step(state, batch[:, :-2], batch[:, -2:])
+        state, loss = bc.train_step(state, batch)
         losses.append(float(loss))
     assert losses[-1] < losses[0]
     path = tmp_path / "bc.msgpack"
-    bc.save(path, state.params)
+    bc.save(path, state.params, CFG)
     loaded = bc.load(path)
     jax.tree.map(np.testing.assert_array_equal, state.params, loaded["params"])
-    np.testing.assert_array_equal(loaded["scale"], SCALE)
+    assert loaded["spec"]["hidden_sizes"] == [16]
+    np.testing.assert_allclose(
+        bc.predictor(loaded)(features(scene)),
+        state.apply_fn({"params": state.params}, features(scene)),
+    )
     final = rollout(scene, 3, bc.planner(loaded))
     assert np.isfinite(final.sim_trajectory.xy).all()
     bc.train(tmp_path, path, CFG)
@@ -111,14 +119,26 @@ def test_bc(tmp_path):
     )
 
 
-def test_low_speed_target():
-    from crashhunter.features import MODEL
-
+def test_frame_and_noise():
     state = make_scene("straight")
-    tr = state.log_trajectory
-    log = tr.replace(vel_x=tr.vel_x.at[0, 10:12].set(0.5), yaw=tr.yaw.at[0, 11].set(0.1))
-    a, ok = expert(state.replace(log_trajectory=log), 10)
-    assert not ok and a[1] == 0
-    noisy = log.replace(vel_x=log.vel_x.at[0, 10:12].set(0.7), vel_y=log.vel_y.at[0, 11].set(0.1))
-    a, ok = expert(state.replace(log_trajectory=noisy), 10)
-    assert not ok and (a * SCALE)[1] == pytest.approx(MODEL.action_spec().maximum[1])
+    tr = state.sim_trajectory
+    x = features(state)
+    np.testing.assert_allclose(x[81:87], [0, 0, 1, 0, 10 / 15, 0])
+    assert np.max(abs(x)) < 2
+    north = state.replace(sim_trajectory=tr.replace(yaw=tr.yaw.at[0, 10].set(jnp.pi / 2)))
+    z = features(north)
+    np.testing.assert_allclose(z[-34:-32], [0, -2 / 30], atol=1e-6)
+    np.testing.assert_allclose(z[-2:], [0, -1], atol=1e-6)
+    np.testing.assert_allclose(z[:4], [0, 9 / 30, 0, -1], atol=1e-6)
+    shifted = perturb(state, jnp.array([0.5, 0.0, 0.1]))
+    np.testing.assert_allclose(future(shifted)[0][:, 1], -0.5)
+    np.testing.assert_allclose(features(shifted)[-2:], [1, -0.5 / 30])
+    np.testing.assert_allclose(features(shifted)[:2], [-9.9 / 30, 0], atol=1e-6)
+    clean, labels, mask, w = examples(state, 1)
+    np.testing.assert_allclose(clean[0], x, atol=1e-6)
+    assert mask.all() and w[0] == 1
+    np.testing.assert_allclose(labels[0, :, 1], 0)
+    log = state.log_trajectory
+    log = log.replace(vel_x=log.vel_x.at[0, 10].set(0.5), valid=log.valid.at[0, 14].set(False))
+    _, _, mask, w = examples(state.replace(log_trajectory=log), 1)
+    assert w[0] == 0.25 and mask.sum() == 9 and not mask[0, 1]

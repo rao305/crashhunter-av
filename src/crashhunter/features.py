@@ -1,4 +1,4 @@
-"""Shared BC observations. Only route geometry may use the future log."""
+"""Shared BC observations. Only route and goal may use the future log."""
 
 import jax
 import jax.numpy as jnp
@@ -6,8 +6,10 @@ from waymax import dynamics
 
 MODEL = dynamics.InvertibleBicycleModel()
 
-SCALE = jnp.array([2.0, 0.03])
-WIDTH = 10 * 9 + 16 * 9 + 128 * 6 + 16 * 2
+FEATURE_VERSION = 2
+WAYPOINTS = 10
+STRIDE = 2
+WIDTH = 10 * 9 + 16 * 9 + 128 * 6 + 16 * 2 + 2
 
 
 def project(xy, valid, position):
@@ -38,7 +40,7 @@ def nearest(offset, valid, count):
     return jnp.pad(idx, (0, max(0, count - len(score)))), jnp.arange(count) < len(score)
 
 
-def features(state):
+def frame(state):
     tr = state.sim_trajectory
     ego = jnp.argmax(state.object_metadata.is_sdc)
     t = state.timestep
@@ -46,6 +48,15 @@ def features(state):
     yaw = tr.yaw[ego, t]
     c, s = jnp.cos(yaw), jnp.sin(yaw)
     rotation = jnp.array([[c, -s], [s, c]])
+
+    return ego, origin, rotation
+
+
+def features(state):
+    tr = state.sim_trajectory
+    t = state.timestep
+    ego, origin, rotation = frame(state)
+    yaw = tr.yaw[ego, t]
 
     def agents(i, j, mask, velocity):
         angle = tr.yaw[i, j] - yaw
@@ -78,32 +89,70 @@ def features(state):
     )
     log = state.log_trajectory
     ahead = route(log.xy[ego], log.valid[ego], origin)
+    times = jnp.arange(log.num_timesteps)
+    goal = jnp.max(jnp.where(log.valid[ego] & (times <= t + 30), times, -1))
+    target = jnp.where(goal >= t, log.xy[ego, goal] - origin, 0)
     return jnp.concatenate(
         (
             history,
             objects,
             jnp.where(ok[:, None], points, 0).ravel(),
             ((ahead - origin) @ rotation / 30).ravel(),
+            target @ rotation / 30,
         )
     )
 
 
-def expert(state, t):
-    a = MODEL.inverse(state.log_trajectory, state.object_metadata, t)
-    ego = jnp.argmax(state.object_metadata.is_sdc)
-    speed = state.log_trajectory.speed[ego]
-    moving = (speed[t] >= 1.0) & (speed[t + 1] >= 1.0)
-    return a.data[ego] / SCALE, a.valid[ego, 0] & moving
+def future(state):
+    ego, origin, rotation = frame(state)
+    log = state.log_trajectory
+    t = state.timestep
+    times = t + STRIDE * jnp.arange(1, WAYPOINTS + 1)
+    valid = (times < log.num_timesteps) & log.valid[ego, times] & log.valid[ego, t]
+    xy = (log.xy[ego, times] - origin) @ rotation
+    return jnp.where(valid[:, None], xy, 0), valid
 
 
-def examples(state, horizon):
+def perturb(state, noise):
+    """Transform ego history about its current centre, leaving the world and log fixed."""
+    lateral, heading, speed_delta = noise
+    ego, origin, axes = frame(state)
+    tr = state.sim_trajectory
+    c, s = jnp.cos(heading), jnp.sin(heading)
+    transform = jnp.array([[c, s], [-s, c]]) * (1 + speed_delta)
+    xy = (tr.xy[ego] - origin) @ transform + origin + lateral * axes[:, 1]
+    vel = tr.vel_xy[ego] @ transform
+    history = jnp.arange(tr.num_timesteps) <= state.timestep
+
+    def update(field, values):
+        return field.at[ego].set(jnp.where(history, values, field[ego]))
+
+    return state.replace(
+        sim_trajectory=tr.replace(
+            x=update(tr.x, xy[:, 0]),
+            y=update(tr.y, xy[:, 1]),
+            vel_x=update(tr.vel_x, vel[:, 0]),
+            vel_y=update(tr.vel_y, vel[:, 1]),
+            yaw=update(tr.yaw, tr.yaw[ego] + heading),
+        )
+    )
+
+
+def examples(state, horizon, noise=None):
     logged = state.replace(sim_trajectory=state.log_trajectory)
+    ego = jnp.argmax(state.object_metadata.is_sdc)
 
-    def sample(t):
-        target, valid = expert(state, t)
-        return features(logged.replace(timestep=t)), target, valid
+    def sample(t, delta):
+        scene = logged.replace(timestep=t)
+        if delta is not None:
+            scene = perturb(scene, delta)
+        target, valid = future(scene)
+        weight = jnp.where(state.log_trajectory.speed[ego, t] < 1, 0.25, 1.0)
+        return features(scene), target, valid, weight
 
-    return jax.vmap(sample)(state.timestep + jnp.arange(horizon))
+    return jax.vmap(sample)(state.timestep + jnp.arange(horizon), noise)
 
 
-extract = jax.jit(jax.vmap(examples, in_axes=(0, None)), static_argnums=1)
+@jax.jit(static_argnums=1)
+def extract(states, horizon, noise=None):
+    return jax.vmap(examples, in_axes=(0, None, 0))(states, horizon, noise)
