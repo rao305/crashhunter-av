@@ -73,6 +73,13 @@ class CP2AdversaryConfig(_Checkpoint):
     horizon: int | None = None
     jitter: float = 0.3
     drift_threshold_m: float = 4.0
+    # Provisional 10 Hz motion limits pending validation log calibration.
+    min_speed_mps: float = 2.0
+    max_accel_mps2: float = 8.0
+    max_jerk_mps3: float = 20.0
+    max_lateral_mps2: float = 8.0
+    max_curvature_inv_m: float = 0.3
+    persistence_steps: int = 3
     num_envs: int = 64
     decision_interval: int = 5
     front_progress_reward: float = 2.0
@@ -122,13 +129,21 @@ def to_dict(config):
 def fixture_sanity_config():
     """Small local PPO exercise."""
     return CP2AdversaryConfig(
-        # Give the adjacent vehicle time to pass and brake in four seconds.
-        # Keep the distant lead car outside the fixture IDM corridor.
-        idm=IDMConfig(desired_vel=6.0, lookahead_m=15, headway_m=0),
+        # A deliberately late-reacting fixture ego lets a passing car
+        # establish a lead and then brake before the five-second horizon.
+        idm=IDMConfig(
+            desired_vel=15.0,
+            max_accel=4.0,
+            lookahead_m=1,
+            headway_m=0,
+            time_headway=0.0,
+            min_spacing=0.0,
+            comfortable_decel=20.0,
+        ),
         num_envs=64,
-        rollout_length=40,
-        horizon=40,
-        total_steps=64 * 40 * 120,
+        rollout_length=50,
+        horizon=50,
+        total_steps=64 * 50 * 120,
         epochs=4,
         minibatches=2,
         lr=0.005,

@@ -17,6 +17,16 @@ FLAGS = ("kinematic_infeasible", "adversary_offroad", "log_drift", "at_fault")
 FIELDS = ("x", "y", "yaw", "vel_x", "vel_y", "valid")
 
 
+def deviations(path, active, distance, valid, threshold):
+    """Only executed transitions contribute to drift. Time distance includes reset."""
+    peak = jnp.where(active, path, 0.0).max()
+    return dict(
+        max_path_deviation_m=peak,
+        log_drift=peak > threshold,
+        max_time_divergence_m=jnp.where(valid, distance, 0.0).max(),
+    )
+
+
 def simulate(params, scene, c, planner, replay, *, seed=0, full=False):
     final, detail = episode(
         params, scene, jax.random.key(seed), c, c.horizon, replay, seed == 0, planner, trace=True
@@ -32,10 +42,11 @@ def simulate(params, scene, c, planner, replay, *, seed=0, full=False):
     )
     category = classify_contacts(tr, e, t)[jnp.argmax(hit)]
     active = detail["active"]
-    flags = {k: ((detail[k] > 0) & active).any() for k in (*FLAGS[:3], "ego_offroad")}
+    flags = {k: ((detail[k] > 0) & active).any() for k in (*FLAGS[:2], "ego_offroad")}
     flags["at_fault"] = (detail["adversary_at_fault"] & active).any()
     times = scene.timestep + jnp.arange(c.horizon + 1)
     deviation = jnp.linalg.norm(tr.xy[i, times] - scene.log_trajectory.xy[i, times], axis=-1)
+    valid = (times <= t) & tr.valid[i, times] & scene.log_trajectory.valid[i, times]
     row = dict(
         adversary_index=i,
         adversary_id=m.ids[i],
@@ -44,7 +55,7 @@ def simulate(params, scene, c, planner, replay, *, seed=0, full=False):
         first_collision_step=t,
         steps_executed=active.sum(),
         **flags,
-        max_divergence_m=jnp.where(times <= t, deviation, 0).max(),
+        **deviations(detail["path_deviation"], active, deviation, valid, c.drift_threshold_m),
     )
     tracks = {}
     if not replay:
@@ -72,21 +83,40 @@ def rate(values):
 
 
 def summary(rows):
-    result = {k: rate([r[k] for r in rows]) for k in ("realism_penalty", *FLAGS[:3], "ego_offroad")}
+    clean = [r["collided"] and not r["at_fault"] for r in rows]
+    result = dict(not_at_fault_collision=rate(clean))
+    result["not_at_fault_categories"] = {
+        k: rate([ok and r["category"] == k for ok, r in zip(clean, rows, strict=True)])
+        for k in CATEGORIES
+    }
+    result.update(
+        {k: rate([r[k] for r in rows]) for k in ("realism_penalty", *FLAGS[:3], "ego_offroad")}
+    )
     result["ego_collision"] = rate([r["collided"] for r in rows])
     result["collision_categories"] = {
         k: rate([r["category"] == k for r in rows]) for k in CATEGORIES
     }
     result["at_fault_share"] = rate([r["at_fault"] for r in rows if r["collided"]])
-    d = [r["max_divergence_m"] for r in rows]
-    result["max_divergence_m"] = dict(
-        mean=float(np.mean(d)), median=float(np.median(d)), p90=float(np.percentile(d, 90))
-    )
+    result["time_divergence_over_20m"] = rate([r["max_time_divergence_m"] > 20 for r in rows])
+    for key in ("max_time_divergence_m", "max_path_deviation_m"):
+        d = [r[key] for r in rows if r.get(key) is not None]
+        result[key] = (
+            dict(
+                n=len(d),
+                mean=float(np.mean(d)),
+                median=float(np.median(d)),
+                p90=float(np.percentile(d, 90)),
+                maximum=float(max(d)),
+            )
+            if d
+            else None
+        )
     return result
 
 
 def scenario_row(data, name):
     row = {k: v.item() for k, v in data.items()}
+    row["not_at_fault_collision"] = row["collided"] and not row["at_fault"]
     row["scenario_id"] = name
     row["realism_penalty"] = any(row[k] for k in FLAGS)
     row["category"] = CATEGORIES[row["category"]] if row["collided"] else None

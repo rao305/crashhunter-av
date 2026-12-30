@@ -9,6 +9,7 @@ from waymax import datatypes as dt
 from waymax.dynamics.abstract_dynamics import apply_trajectory_update_to_state
 
 from crashhunter.adversary import rewards
+from crashhunter.adversary.motion import clip_action as clip_action
 from crashhunter.adversary.selection import local, select_adversary
 from crashhunter.config import CP2AdversaryConfig
 from crashhunter.features import MODEL
@@ -66,20 +67,6 @@ def reset(scene, config=DEFAULT_CONFIG):
     return s, observe(s)
 
 
-MAX_ACCEL = 3.0
-MAX_BRAKING = 6.0
-MAX_LATERAL = 5.0
-
-
-def clip_action(action, speed):
-    """Acceleration [-6,3] m/s² without reversing, |curvature| <= 0.3/m
-    and lateral acceleration <= 5 m/s² at both ends of the 100 ms step.
-    """
-    a = jnp.clip(action[0], jnp.maximum(-MAX_BRAKING, -10 * speed), MAX_ACCEL)
-    limit = jnp.minimum(0.3, MAX_LATERAL / jnp.maximum(1.0, speed + 0.1 * jnp.maximum(a, 0)) ** 2)
-    return jnp.array([a, jnp.clip(action[1], -limit, limit)])
-
-
 def step(s, action, config=DEFAULT_CONFIG, *, replay=False, planner=None):
     scene, i = s.scene, s.index
     if planner is None:
@@ -114,9 +101,11 @@ def step(s, action, config=DEFAULT_CONFIG, *, replay=False, planner=None):
         front_progress=rewards.front_proximity(scene, i) - rewards.front_proximity(previous, i),
         ego_collision=rewards.ego_collision(scene),
         ego_offroad=rewards.offroad(scene, e),
-        adversary_at_fault=rewards.adversary_at_fault(scene, i),
+        adversary_at_fault=rewards.adversary_at_fault(scene, i, s.start),
         adversary_offroad=rewards.offroad(scene, i),
-        kinematic_infeasible=rewards.kinematic_infeasible(scene, i),
+        kinematic_infeasible=rewards.kinematic_infeasible(
+            scene, i, config, None if replay else u, s.start
+        ),
         log_drift=rewards.log_drift(scene, i, config.drift_threshold_m),
     )
     done = (scene.timestep >= s.end) | info["ego_collision"] | info["ego_offroad"]

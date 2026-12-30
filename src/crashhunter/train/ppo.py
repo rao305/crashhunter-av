@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import optax
 from flax.training.train_state import TrainState
 
-from crashhunter.adversary import env
+from crashhunter.adversary import env, motion, rewards
 from crashhunter.config import CP2AdversaryConfig
 from crashhunter.fixtures.synthetic_scenes import batch_scenes, make_scene
 
@@ -40,8 +40,8 @@ def controls(z, speed):
     a, lateral = z.clip(-1, 1)
     return jnp.array(
         [
-            a * jnp.where(a < 0, env.MAX_BRAKING, env.MAX_ACCEL),
-            lateral * env.MAX_LATERAL / jnp.maximum(1.0, speed) ** 2,
+            a * jnp.where(a < 0, motion.MAX_BRAKING, motion.MAX_ACCEL),
+            lateral * motion.MAX_LATERAL / jnp.maximum(1.0, speed) ** 2,
         ]
     )
 
@@ -90,7 +90,10 @@ def episode(
             detail = None
             if trace:
                 detail = dict(
-                    **info, active=~done, actions=None if replay else env.clip_action(action, o[6])
+                    **info,
+                    path_deviation=rewards.path_deviation(ns.scene, ns.index),
+                    active=~done,
+                    actions=None if replay else env.clip_action(action, o[6]),
                 )
             return (*next_state, done | d), (jnp.where(done, 0.0, r), events & ~done, detail)
 

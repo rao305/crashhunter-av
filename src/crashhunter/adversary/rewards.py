@@ -2,10 +2,10 @@
 
 import jax
 import jax.numpy as jnp
-from waymax.metrics.comfort import KinematicsInfeasibilityMetric
 from waymax.metrics.roadgraph import is_offroad
 from waymax.utils import geometry
 
+from crashhunter.adversary import motion
 from crashhunter.adversary.selection import local
 from crashhunter.config import CP2AdversaryConfig
 
@@ -26,9 +26,13 @@ def offroad(state, index):
     return is_offroad(frame, state.roadgraph_points)[0]
 
 
-def kinematic_infeasible(state, index):
-    result = KinematicsInfeasibilityMetric().compute(state)
-    return result.valid[index] & (result.value[index] > 0)
+def kinematic_infeasible(state, index, config=DEFAULT_CONFIG, action=None, start=0):
+    tr = state.sim_trajectory
+    ids = state.timestep + jnp.arange(-config.persistence_steps - 1, 1)
+    k = jnp.maximum(ids, start)
+    return motion.infeasible(
+        tr.speed[index, k], tr.yaw[index, k], tr.valid[index, k] & (ids >= start), config, action
+    )
 
 
 def path_error(state, index):
@@ -54,27 +58,29 @@ def path_error(state, index):
 
 
 def log_drift(state, index, threshold=CP2AdversaryConfig.drift_threshold_m):
-    return jnp.maximum(path_error(state, index)[0] - threshold, 0.0)
+    return jnp.maximum(path_deviation(state, index) - threshold, 0.0)
 
 
-def adversary_at_fault(state, index):
-    """Require pair overlap. Approximate contact x by the midpoint of the
-    intersecting longitudinal projections in ego coordinates. A trailing
-    center and rear-half contact imply fault. So does a sideswipe within
-    75% of summed half-lengths when ego tracks its log within 0.5 m and 0.15 rad.
-    """
+def path_deviation(state, index):
+    return jnp.where(state.current_sim_trajectory.valid[index, 0], path_error(state, index)[0], 0.0)
+
+
+def adversary_at_fault(state, index, start=0):
+    """Require actual pair overlap, then apply the shared motion rule."""
+    tr = state.sim_trajectory
     f = state.current_sim_trajectory
     e = jnp.argmax(state.object_metadata.is_sdc)
     boxes = f.stack_fields(["x", "y", "length", "width", "yaw"])[:, 0]
     hit = geometry.has_overlap(boxes[e], boxes[index]) & f.valid[e, 0] & f.valid[index, 0]
-    x = local(f.xy[index, 0] - f.xy[e, 0], f.yaw[e, 0])[0]
-    angle = f.yaw[index, 0] - f.yaw[e, 0]
-    a, b = f.length[e, 0] / 2, f.length[index, 0] / 2
-    extent = b * jnp.abs(jnp.cos(angle)) + f.width[index, 0] / 2 * jnp.abs(jnp.sin(angle))
-    rear = (x < 0) & (jnp.maximum(-a, x - extent) + jnp.minimum(a, x + extent) < 0)
-    _, y, yaw = path_error(state, e)
-    side = (jnp.abs(x) < 0.75 * (a + b)) & (jnp.abs(y) < 0.5) & (jnp.abs(yaw) < 0.15)
-    return hit & (rear | side)
+    return hit & motion.track_fault(
+        tr.xy[index] - tr.xy[e],
+        tr.yaw[e],
+        tr.vel_xy[e],
+        tr.vel_xy[index],
+        tr.valid[e] & tr.valid[index],
+        state.timestep,
+        start,
+    )
 
 
 def front_proximity(state, index):

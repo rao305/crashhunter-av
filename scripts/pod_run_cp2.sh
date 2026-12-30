@@ -11,7 +11,7 @@ archive=${OUT_TARBALL:-$workspace/crashhunter_cp2_artifacts.tar.gz}
 guard_start CP2 "logs/pod_cp2_${stamp}.log" "logs/times_${stamp}.tsv"
 
 preflight() {
-    printf "Plan (s) preflight 10 install 60 smoke 30 credentials 15 manifests 10 BC 10 (optional rebuild 1200) cache 1800 tune 2x%s train %s eval 600 mine 30 pack 30\n" "$tune" "$train"
+    printf "Plan (s) preflight 10 install 60 smoke 30 credentials 15 manifests 10 BC 10 (optional rebuild 1200) cache 1800 calibrate 60 tune 2x%s train %s eval 600 mine 30 pack 30\n" "$tune" "$train"
     if [[ -f $BC_CHECKPOINT ]]; then printf "BC present true\n"; else printf "BC present false\n"; fi
     [[ $ego == bc || $ego == idm ]] || exit 1
     gpu_preflight
@@ -65,6 +65,7 @@ stage 3-credentials "${pipeline[@]}" credentials
 stage 4-manifests "${pipeline[@]}" manifests
 stage 5-bc bc_target
 stage 6-cache "${pipeline[@]}" cache
+stage 6-calibrate "${pipeline[@]}" calibrate
 unset GOOGLE_APPLICATION_CREDENTIALS_JSON
 stage 7-tune "${pipeline[@]}" tune --ego "$ego" --seconds "$tune"
 stage 8-train "${pipeline[@]}" train --ego "$ego" --seconds "$train"

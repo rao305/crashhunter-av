@@ -20,6 +20,7 @@ from crashhunter.config import cp2_real_config
 from crashhunter.data.manifests import load_manifest
 from crashhunter.data.womd import scenes
 from crashhunter.eval.adversary import evaluate, mine
+from crashhunter.eval.calibration import calibrate
 from crashhunter.eval.metrics import write_metrics_json
 from crashhunter.pipelines import cp1
 from crashhunter.planners import bc
@@ -31,6 +32,7 @@ PARAMS = Path("checkpoints/cp2.msgpack")
 LOSSES = PARAMS.with_suffix(".losses.json")
 TUNING = PARAMS.with_suffix(".tuning.json")
 RESULT = Path("results/cp2_adversary.json")
+CALIBRATION = Path("outputs/cp2_kinematics.json")
 BANK = Path("mining/cp2_bank.npz")
 SPLITS = ("training", "validation")
 
@@ -49,7 +51,17 @@ def pack(root, times, log, archive):
     )
     archive.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive, "w:gz") as tar:
-        for path in (RESULT, PARAMS, LOSSES, TUNING, BANK, BANK.with_suffix(".json"), log, times):
+        for path in (
+            RESULT,
+            CALIBRATION,
+            PARAMS,
+            LOSSES,
+            TUNING,
+            BANK,
+            BANK.with_suffix(".json"),
+            log,
+            times,
+        ):
             tar.add(path, recursive=False)
         for split in SPLITS:
             tar.add(root / split / "index.json", arcname=f"cache/{split}/index.json")
@@ -111,6 +123,9 @@ def run(args):
     for s, index in indices.items():
         if index["manifest_sha256"] != hashes[s] or index["total"] != manifests[s]["count"]:
             raise ValueError("Cache manifest mismatch")
+    if stage == "calibrate":
+        print(calibrate(root / "validation", CALIBRATION, c))
+        return
     planner, target = make_target(args.ego, hashes)
     split = "validation" if stage == "eval" else "training"
     pool = cache.load(root / split, indices[split])
@@ -155,7 +170,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "stage",
-        choices=("credentials", "manifests", "cache", "tune", "train", "eval", "mine", "pack"),
+        choices=(
+            "credentials",
+            "manifests",
+            "cache",
+            "calibrate",
+            "tune",
+            "train",
+            "eval",
+            "mine",
+            "pack",
+        ),
     )
     parser.add_argument("paths", nargs="*", type=Path)
     parser.add_argument("--ego", choices=("bc", "idm"), default="bc")
