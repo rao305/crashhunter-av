@@ -7,12 +7,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from waymax import datatypes as dt
 
 from crashhunter.adversary import env
 from crashhunter.config import CP1PlannerConfig, CP3Config, DataConfig, cp2_real_config
 from crashhunter.features import features
 from crashhunter.fixtures.synthetic_scenes import batch_scenes, make_scene
-from crashhunter.planners import bc
+from crashhunter.planners import bc, tracking
 from crashhunter.train import ppo, robust
 
 C = CP3Config(data=DataConfig(horizon=2), num_envs=4, bank_fraction=0.5, epochs=1, minibatches=2)
@@ -104,9 +105,81 @@ def test_evaluation(checkpoint, tmp_path):
         assert result["bc"]["not_at_fault_collision"]["n"] == result["N"]
         if mode != "normal":
             assert "at_fault_share" in result["bc"]
+            primary = result["primary"]["not_at_fault_collision"]
+            assert primary["bc"] == result["bc"]["not_at_fault_collision"]
+            assert primary["robust"] == result["robust"]["not_at_fault_collision"]
+            assert (
+                primary["paired_difference"]
+                == result["paired_difference"]["not_at_fault_collision"]
+            )
+            for side in (primary["bc"], primary["robust"]):
+                assert set(side) == {"count", "n", "rate", "ci95"}
+            assert set(primary["paired_difference"]) == {"mean", "ci95", "n"}
+        else:
+            assert "primary" not in result
+    assert set(report["done_criteria"]) == {"definition", "modes", "tolerance_passed", "passed"}
+    assert "95%" in report["done_criteria"]["definition"]
+    # robust == BC here, so no mode beats and the run cannot pass.
+    assert report["done_criteria"]["tolerance_passed"]
+    assert not report["done_criteria"]["passed"]
+    for mode in ("frozen_adversary", "retrained_adversary"):
+        assert report["done_criteria"]["modes"][mode] == dict(
+            difference=0.0, ci95=[0.0, 0.0], beats=False
+        )
     normal = report["held_out"]["normal"]
     normal["robust"]["progress"]["mean"] -= 0.03
     assert not runner.tolerance(normal, C.tolerance)["passed"]
+
+
+def test_done_criteria():
+    from crashhunter.eval.runner import done_criteria
+
+    def paired(mean, lo, hi):
+        return dict(mean=mean, ci95=[lo, hi], n=1)
+
+    both = dict(
+        frozen_adversary=paired(-0.05, -0.10, -0.01),
+        retrained_adversary=paired(-0.03, -0.06, -0.01),
+    )
+
+    # CI upper bound below zero in both modes -> each beats and pass with tolerance.
+    result = done_criteria(both, True)
+    assert result["tolerance_passed"] and result["passed"]
+    assert result["modes"]["frozen_adversary"] == dict(
+        difference=-0.05, ci95=[-0.10, -0.01], beats=True
+    )
+    assert result["modes"]["retrained_adversary"]["beats"]
+
+    # CI upper bound at/above zero for one mode -> no beat there, overall fail.
+    result = done_criteria(
+        dict(
+            frozen_adversary=paired(0.0, -0.01, 0.00),
+            retrained_adversary=paired(-0.03, -0.06, -0.01),
+        ),
+        True,
+    )
+    assert not result["modes"]["frozen_adversary"]["beats"]
+    assert not result["passed"]
+
+    # Both modes beat but the normal tolerance check fails -> overall fail.
+    result = done_criteria(both, False)
+    assert not result["tolerance_passed"] and not result["passed"]
+
+    # Exactly one adversarial mode beaten -> overall fail even with tolerance.
+    result = done_criteria(
+        dict(
+            frozen_adversary=paired(-0.05, -0.10, -0.01),
+            retrained_adversary=paired(0.01, -0.02, 0.02),
+        ),
+        True,
+    )
+    assert result["modes"]["frozen_adversary"]["beats"]
+    assert not result["modes"]["retrained_adversary"]["beats"]
+    assert not result["passed"]
+
+    # Definition records the configured CI level.
+    assert "95%" in done_criteria(both, True, ci_level=0.95)["definition"]
+    assert "90%" in done_criteria(both, True, ci_level=0.90)["definition"]
 
 
 def test_pack(tmp_path, monkeypatch):
@@ -166,3 +239,93 @@ def test_full_validation_cache(tmp_path, monkeypatch):
     )
     bank = cp3.replay_pool(directory, index, arrays)
     assert bank.shape == (1,) and bank.log_trajectory.x[0, 2, 90] == 1
+
+
+def _collision_scene(behind):
+    """Park the ego and park the selected adversary on top of it (not at fault)
+    or 4 m directly behind it (a rear-end, at fault), so the first step collides."""
+    scene = make_scene("straight")
+    t = int(scene.timestep)
+    ex, ey = float(scene.log_trajectory.x[0, t]), float(scene.log_trajectory.y[0, t])
+    n = scene.log_trajectory.x.shape[1]
+    parked = dict(
+        x=jnp.full(n, ex),
+        y=jnp.full(n, ey),
+        vel_x=jnp.zeros(n),
+        vel_y=jnp.zeros(n),
+    )
+    log = scene.log_trajectory.replace(
+        x=scene.log_trajectory.x.at[0].set(parked["x"]),
+        y=scene.log_trajectory.y.at[0].set(parked["y"]),
+        vel_x=scene.log_trajectory.vel_x.at[0].set(parked["vel_x"]),
+        vel_y=scene.log_trajectory.vel_y.at[0].set(parked["vel_y"]),
+    )
+    sim = scene.sim_trajectory.replace(
+        x=scene.sim_trajectory.x.at[0].set(parked["x"]),
+        y=scene.sim_trajectory.y.at[0].set(parked["y"]),
+        vel_x=scene.sim_trajectory.vel_x.at[0].set(parked["vel_x"]),
+        vel_y=scene.sim_trajectory.vel_y.at[0].set(parked["vel_y"]),
+    )
+    scene = dt.update_state_by_log(
+        scene.replace(log_trajectory=log, sim_trajectory=sim, timestep=jnp.array(-1)), 11
+    )
+    st, _ = env.reset(scene, A)
+    t = int(st.scene.timestep)
+    ex = float(st.scene.sim_trajectory.x[0, t])
+    ey = float(st.scene.sim_trajectory.y[0, t])
+    dx = -4.0 if behind else 0.0
+    sim = st.scene.sim_trajectory
+    lg = st.scene.log_trajectory
+    for tt in (t, t + 1):
+        sim = sim.replace(x=sim.x.at[2, tt].set(ex + dx), y=sim.y.at[2, tt].set(ey))
+        lg = lg.replace(x=lg.x.at[2, tt].set(ex + dx), y=lg.y.at[2, tt].set(ey))
+    return st.scene.replace(sim_trajectory=sim, log_trajectory=lg)
+
+
+def test_collision_at_fault_terms():
+    """At-fault collisions earn no penalty; not-at-fault collisions earn -3."""
+    scene = make_scene("straight")
+    start = int(scene.timestep)
+    previous = 0.0
+    at_fault = dict(
+        ego_collision=jnp.array(True),
+        ego_offroad=jnp.array(False),
+        adversary_at_fault=jnp.array(True),
+    )
+    not_at_fault = dict(
+        ego_collision=jnp.array(True),
+        ego_offroad=jnp.array(False),
+        adversary_at_fault=jnp.array(False),
+    )
+    p_at, parts_at = robust.terms(scene, start, previous, at_fault, C)
+    p_na, parts_na = robust.terms(scene, start, previous, not_at_fault, C)
+
+    # Collision reward: only the not-at-fault count is charged.
+    assert float(-C.collision_cost * parts_at["collision_not_at_fault"]) == 0.0
+    assert bool(parts_at["collision_at_fault"])
+    assert float(-C.collision_cost * parts_na["collision_not_at_fault"]) == -C.collision_cost
+    assert not bool(parts_na["collision_at_fault"])
+    # The progress term is unaffected by fault and is still credited on collision.
+    assert p_at == p_na
+    assert float(parts_at["progress"]) == pytest.approx(C.progress_weight * (p_at - previous))
+
+
+def test_collision_termination(checkpoint):
+    """Both at-fault and not-at-fault collisions terminate the episode loop."""
+    model = bc.Policy(tuple(checkpoint["spec"]["hidden_sizes"]))
+    tracker = tracking.Tracker(**checkpoint["spec"]["tracker"])
+    params = robust.initialize(checkpoint, C)
+    adversary = ppo.initialize(0)
+    for behind in (False, True):
+        scene = _collision_scene(behind)
+        data, parts = robust.episode(
+            params, adversary, scene, jnp.array(False), jax.random.key(0), C, A, model, tracker
+        )
+        assert bool(data["done"][0])  # terminated on the collision step
+        assert bool(~data["mask"][1])  # padding after termination is masked
+        if behind:
+            assert float(parts["collision_not_at_fault"].sum()) == 0.0
+            assert float(parts["collision_at_fault"].sum()) == 1.0
+        else:
+            assert float(parts["collision_not_at_fault"].sum()) == 1.0
+            assert float(parts["collision_at_fault"].sum()) == 0.0
