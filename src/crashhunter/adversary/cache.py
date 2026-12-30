@@ -37,7 +37,7 @@ def restore(arrays):
     return dt.SimulatorState(**parts)
 
 
-def build(iterator, directory, sha, shard_size=256):
+def build(iterator, directory, sha, shard_size=256, *, keep_all=False):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     counts = Counter(dict.fromkeys(REASONS, 0))
@@ -54,14 +54,17 @@ def build(iterator, directory, sha, shard_size=256):
     for number, (name, scene) in enumerate(iterator, 1):
         ok, code, i = jax.device_get(inspect_candidate(scene))
         counts[REASONS[int(code)]] += 1
-        if ok:
+        if ok or keep_all:
             entries.append(dict(scenario_id=name, adversary_index=int(i)))
+            if keep_all:
+                entries[-1]["candidate"] = bool(ok)
             batch.append(dict(flatten(jax.device_get(scene))))
             if len(batch) == shard_size:
                 flush()
         if number % 100 == 0:
             print(
-                f"cache split={directory.name} scenes={number} qualified={len(entries)}", flush=True
+                f"cache split={directory.name} scenes={number} qualified={counts['qualified']}",
+                flush=True,
             )
     if batch:
         flush()
@@ -79,7 +82,7 @@ def build(iterator, directory, sha, shard_size=256):
 
 def load(directory, index):
     """Allocate host arrays once so random batches never decompress shards again."""
-    n = index["qualified"]
+    n = len(index["entries"])
     if not n:
         raise ValueError("No qualifying scenes")
     arrays = {}

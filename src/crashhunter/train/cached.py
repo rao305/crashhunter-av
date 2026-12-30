@@ -11,11 +11,11 @@ from crashhunter.adversary.cache import batch
 from crashhunter.train import ppo
 
 
-def fit(pool, indices, c, planner, seconds, max_iterations):
+def fit(pool, indices, c, planner, seconds, max_iterations, *, initial=None):
     if seconds <= 0 or max_iterations < 1 or not len(indices):
         raise ValueError("Need positive budget and nonempty train split")
     start = time.monotonic()
-    state = ppo.optimizer(ppo.initialize(0), c)
+    state = ppo.optimizer(ppo.initialize(0) if initial is None else initial, c)
     rng = np.random.default_rng(0)
     key = jax.random.key(0)
     history = []

@@ -1,0 +1,142 @@
+"""Paired CP3 comparisons on disjoint held-out and seen populations."""
+
+import time
+from dataclasses import asdict
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from crashhunter.adversary import cache, rewards
+from crashhunter.env.rollout import rollout
+from crashhunter.eval import adversary, baselines, metrics
+from crashhunter.eval.bootstrap import bootstrap_ci
+
+
+def split(entries, bank_ids):
+    ids = [e["scenario_id"] for e in entries]
+    if len(set(ids)) != len(ids) or not bank_ids <= {
+        e["scenario_id"] for e in entries if e["candidate"]
+    }:
+        raise ValueError("Invalid validation/bank IDs")
+    return {
+        key: [i for i, name in enumerate(ids) if (name in bank_ids) == seen]
+        for key, seen in (("held_out", False), ("seen_bank", True))
+    }
+
+
+def estimate(x):
+    mean, lo, hi = bootstrap_ci(x)
+    return dict(mean=mean, ci95=[lo, hi], n=len(x))
+
+
+def tolerance(normal, limits):
+    checks = {}
+    for key, limit in asdict(limits).items():
+        progress = key == "progress"
+        field = "mean" if progress else "rate"
+        base = normal["bc"][key][field]
+        value = normal["robust"][key][field]
+        bound = base - limit if progress else base + limit
+        checks[key] = dict(
+            bc=base,
+            robust=value,
+            bound=bound,
+            passed=value >= bound if progress else value <= bound,
+            paired_difference=normal["paired_difference"][key],
+        )
+    return dict(checks=checks, passed=all(x["passed"] for x in checks.values()))
+
+
+def simulate(scene, params, planner, a):
+    if params is None:
+        final = rollout(scene, a.horizon, planner)
+        row = metrics.baseline_metrics(final, scene.timestep + 1)
+        t = row["collision_detail"]["timestep"]
+        partner = jnp.argmax(row["contacts"]["hit"])
+        fault = rewards.adversary_at_fault(final.replace(timestep=t), partner, scene.timestep)
+        row["not_at_fault_collision"] = row["collision"] & ~fault
+        return row
+    row, _, final, _ = adversary.simulate(params, scene, a, planner, False, full=True)
+    row["progress"] = metrics.route_progress(final, scene.timestep)[0]
+    return row
+
+
+def compare(pool, entries, indices, params, simulate_batch, a):
+    normal = params is None
+    result = dict(N=len(indices))
+    values = {}
+    for name, run in simulate_batch.items():
+        rows = []
+        for start in range(0, len(indices), a.num_envs):
+            part = indices[start : start + a.num_envs]
+            ids = np.pad(part, (0, a.num_envs - len(part)), mode="edge")
+            data = jax.device_get(run(cache.batch(pool, ids), params))
+            for j, i in enumerate(part):
+                entry = entries[i]
+                if normal:
+                    row = metrics.scenario_record(data, j)
+                    row.update(collided=row["collision"], ego_offroad=row["offroad"])
+                else:
+                    row = adversary.scenario_row(
+                        {k: v[j] for k, v in data.items()}, entry["scenario_id"]
+                    )
+                    if row["adversary_index"] != entry["adversary_index"]:
+                        raise ValueError("Cached selection mismatch")
+                rows.append(row)
+        if normal:
+            summary = baselines.summarize(rows)
+            summary["ego_collision"] = summary.pop("collision")
+            summary["ego_offroad"] = summary.pop("offroad")
+            summary["not_at_fault_collision"] = adversary.rate(
+                [r["not_at_fault_collision"] for r in rows]
+            )
+        else:
+            summary = adversary.summary(rows)
+            for k in ("max_path_deviation_m", "max_time_divergence_m"):
+                summary[k].update(estimate([r[k] for r in rows]))
+        values[name] = {
+            key: np.array([r[field] for r in rows], float)
+            for key, field in dict(
+                ego_collision="collided",
+                ego_offroad="ego_offroad",
+                progress="progress",
+                not_at_fault_collision="not_at_fault_collision",
+            ).items()
+        }
+        summary["progress"] = estimate(values[name]["progress"])
+        result[name] = summary
+    result["paired_difference"] = {
+        k: estimate(v - values["bc"][k]) for k, v in values["robust"].items()
+    }
+    return result
+
+
+def evaluate(pool, entries, bank_ids, planners, frozen, retrained, c, a, meta, output):
+    start = time.monotonic()
+    runs = {
+        name: jax.jit(
+            jax.vmap(
+                lambda scene, p, planner=planner: simulate(scene, p, planner, a), in_axes=(0, None)
+            )
+        )
+        for name, planner in planners.items()
+    }
+    result = dict(meta=meta)
+    for group, ids in split(entries, bank_ids).items():
+        candidates = [i for i in ids if entries[i]["candidate"]]
+        result[group] = {}
+        for mode, params in dict(
+            normal=None, frozen_adversary=frozen, retrained_adversary=retrained
+        ).items():
+            subset = ids if params is None else candidates
+            print(group, mode, len(subset), flush=True)
+            result[group][mode] = compare(pool, entries, subset, params, runs, a)
+    result["tolerance"] = tolerance(result["held_out"]["normal"], c.tolerance)
+    meta.update(
+        excluded_bank_ids=len(bank_ids),
+        N={k: v["N"] for k, v in result["held_out"].items()},
+        seen_bank_N=len(bank_ids),
+        eval_wall_seconds=time.monotonic() - start,
+    )
+    metrics.write_metrics_json(output, result)
