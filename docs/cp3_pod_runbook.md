@@ -34,7 +34,7 @@ ADV_CHECKPOINT_SHA256=$(awk '$2=="cp2.msgpack"{print $1}' ../SHA256SUMS) \
 CP3_BANK=/workspace/cp2_bank_filtered.npz \
 CP3_BANK_SHA256=$(awk '$2=="cp2_bank_filtered.npz"{print $1}' ../SHA256SUMS) \
 CP3_CACHE=/workspace/cache/cp3 CP3_TRAIN_SECONDS=5400 CP3_ADV_RETRAIN_SECONDS=2400 \
-AUTO_TERMINATE_ON_FAILURE=1 IDLE_MINUTES=20 SUCCESS_IDLE_TERMINATE_MINUTES=60 \
+AUTO_TERMINATE_ON_FAILURE=1 IDLE_MINUTES=30 SUCCESS_IDLE_TERMINATE_MINUTES=60 \
 OUT_TARBALL=/workspace/crashhunter_cp3_artifacts.tar.gz bash scripts/pod_run_cp3.sh
 ```
 
@@ -65,15 +65,17 @@ The training cache uses CP2 candidates. Validation keeps all scenes with a candi
 
 From frame 10, replan every 0.1 s for up to 80 transitions. The actor starts with the CP1 weights and tracker. It samples ten ego-frame xy waypoints from a diagonal Gaussian with 20 learned state-independent log standard deviations initialized to log(sigma0), clipped to [−4, 1]. Default sigma0 is 0.3 m. Pure pursuit feeds InvertibleBicycleModel. Deterministic inference uses the mean, exactly BC at initialization. A separate two-layer value MLP sees the same features.
 
-PPO adds kl_coef (0.1) times the active-step mean of KL(current || frozen BC) to the loss. Per step sum 0.5 × [exp(2d) − 1 − 2d + ((mean − BC mean)/sigma0)²] over coordinates, with d = log_std − log(sigma0). The reference uses fixed sigma0. Reward is the increment in CP1 route progress fraction, minus 3 for any ego overlap and 2 for ego off-road. Either ends the episode. Subtract 0.0001 per unit of absolute jerk above 10 m/s³, 0.001 per unit of absolute lateral acceleration above 3 m/s² and 0.005 per metre of logged path deviation beyond 2 m. CP3Config fixes weights and sampling before launch. The retrain stage initializes CP2 PPO from the supplied adversary, using its revised fault and kinematic rules against the deterministic robust ego on training candidates.
+PPO adds kl_coef (0.1) times the active-step mean of KL(current || frozen BC) to the loss. Per step sum 0.5 × [exp(2d) − 1 − 2d + ((mean − BC mean)/sigma0)²] over coordinates, with d = log_std − log(sigma0). The reference uses fixed sigma0. Reward is the increment in CP1 route progress fraction, which is retained even when a collision ends the episode, minus 3 for an ego overlap that is not assigned to the adversary and 2 for ego off-road. Either ego overlap ends the episode: an adversary-at-fault overlap ends it without the -3 penalty, while a not-at-fault overlap keeps the -3. Subtract 0.0001 per unit of absolute jerk above 10 m/s³, 0.001 per unit of absolute lateral acceleration above 3 m/s² and 0.005 per metre of logged path deviation beyond 2 m. CP3Config fixes weights and sampling before launch. The retrain stage initializes CP2 PPO from the supplied adversary, using its revised fault and kinematic rules against the deterministic robust ego on training candidates.
 
 ## Read the comparison
 
 All bank IDs are reserved as seen_bank, even if a short run samples only some. With the reviewed 97-scene bank expect 1903 held-out normal scenarios and 900 of the original 997 candidates in each attack mode. Both planners see the same ordered IDs. The separate seen_bank section repeats all three comparisons on those validation scenes. Only training uses the stored attack trajectories.
 
-Normal runs use full CP1 rollouts and first-contact categories. For the supplementary normal fault measure apply the revised rule to the first overlapping slot. Attacks stop at the first ego failure and measure progress against the full route. The primary event is an ego collision without assigned fault for the selected adversary under the revised CP2 rule. This heuristic can include collisions with other vehicles. Check realism flags, collided-only fault share, spatial path deviation and time-matched divergence alongside it. Bootstrap intervals use 1000 scenario resamples, seed 0. Paired intervals resample per-scene robust minus BC differences.
+Normal runs use full CP1 rollouts and first-contact categories. For the supplementary normal fault measure apply the revised rule to the first overlapping slot. Attacks stop at the first ego failure and measure progress against the full route.
 
-CP3Config.tolerance fixes three inclusive checks on held-out normal point estimates before the run. Robust collision and off-road rates must each stay within +1.0 percentage point of the corresponding BC rate. Mean progress must be at least BC minus 0.02. All three must pass. Intervals provide context. Use the paired BC reference because historical CP1 rates include the bank.
+The primary metric for each attack mode is the not-at-fault ego collision rate under the revised CP2 rule, reported under that mode's `primary` key. It lists the BC and robust count, n, rate and bootstrap 95% interval, and the paired per-scene robust minus BC difference with its own paired bootstrap 95% interval. Any-collision, collision categories and at-fault counts remain secondary. `done_criteria` records the verdict: robust beats BC in a mode when the upper bound of that paired difference interval is below zero, and the run passes overall when it beats BC in both `frozen_adversary` and `retrained_adversary` and the held-out normal tolerance check passes. Bootstrap intervals use 1000 scenario resamples, seed 0; the confidence level, resample count and seed are CP3Config fields (`ci_level`, `bootstrap_samples`, `bootstrap_seed`). Paired intervals resample per-scene robust minus BC differences.
+
+CP3Config.tolerance fixes three inclusive checks on held-out normal point estimates. Robust collision and off-road rates must each stay within +1.0 percentage point of the corresponding BC rate. Mean progress must be at least BC minus 0.02. All three must pass for the overall done-criteria verdict, together with beating BC in both attack modes. Intervals provide context. Use the paired BC reference because historical CP1 rates include the bank.
 
 ## Retrieve and terminate
 
