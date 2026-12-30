@@ -42,13 +42,25 @@ class _Checkpoint:
 
 
 @dataclass(frozen=True)
+class IDMConfig:
+    desired_vel: float = 30.0
+    lookahead_m: int = 50
+    headway_m: int = 30
+    time_headway: float = 2.0
+    min_spacing: float = 2.0
+    max_accel: float = 2.0
+    comfortable_decel: float = 4.0
+
+
+@dataclass(frozen=True)
 class CP1PlannerConfig(_Checkpoint):
+    idm: IDMConfig = IDMConfig()
+    learning_rates: tuple[float, ...] = (1e-4, 3e-4)
     baseline: str = "idm"
     bc_epochs: int = 25
     batch_size: int = 4096
     seed: int = 0
     scene_batch: int = 8
-    lr: float = 0.0003
     hidden_sizes: tuple[int, ...] = (512, 512, 512)
 
 
