@@ -20,7 +20,7 @@ CP1 selects 10,000 training and 2,000 held-out official validation scenarios fro
 
 Waymax replays the first 11 frames. WOMD simulation keeps all 128 object slots by default. A smaller cap retains the SDC first, then the nearest valid objects by planar distance to the SDC at frame 10 (zero-based), breaking ties in record order. Fixture scenes are unchanged.
 
-IDM is a kinematics-free reference baseline. Waymax StateDynamics moves pose-to-pose without bicycle limits. CP2 attacks BC and CP3 will harden the planner under Waymax InvertibleBicycleModel. The CP1 BC acceptance targets are off-road ≤ 10% and collision ≤ 15% on the same 2,000 validation scenarios.
+IDM is a kinematics-free reference baseline. Waymax StateDynamics moves pose-to-pose without bicycle limits. CP2 attacks BC and CP3 hardens the planner under Waymax InvertibleBicycleModel. The CP1 BC acceptance targets are off-road ≤ 10% and collision ≤ 15% on the same 2,000 validation scenarios.
 
 IDM uses Waymax's free-road target of 30 m/s to avoid forcing highway traffic down to urban speeds without reading future speeds. It checks current traffic boxes along the logged ego route every metre for 50 m plus 30 m of headway. Only the detection corridor extends straight past the last waypoint. Waymax StateDynamics applies interpolated poses directly and holds at the route end. Traffic follows the log for both planners.
 
@@ -112,3 +112,9 @@ Before terminating the pod, [render and retrieve side-by-side CP2 clips](docs/cp
 CP2 verifies the committed CP1 manifests and filters the selected vehicle once per scenario at frame 10. The logged ego must be valid. The selected valid non-SDC vehicle must be within 30 m, valid through frame 90 and moving at least 1 m/s at frame 10 or on average over frames 11–90. Each split index records qualifying counts and the first rejection reason. The compressed cache retains every CP1 object, frame and map point.
 
 Tune two learning rates on training candidates, reserving a fixed 5% for collision rate minus realism-penalty rate. Retrain from scratch on all training candidates. Compare deterministic attacks with log replay on the same qualifying validation scenes. The archive contains paired results, checkpoints and a mining bank of collisions unique to the trained condition. The pod remains up for retrieval. Verify the downloaded checksum before manual termination.
+
+## CP3 robust planner
+
+Follow the [A5000 runbook](docs/cp3_pod_runbook.md) for the private inputs and guarded launch. CP3 fine-tunes the CP1 waypoint mean with PPO and a Gaussian KL penalty toward frozen BC. Training mixes logged traffic, live CP2 attacks and filtered bank replay. A second PPO run adapts the CP2 adversary to the deterministic robust planner.
+
+`results/cp3_robust.json` compares BC and robust on matched normal, frozen-adversary and retrained-adversary scenarios. Every held-out comparison excludes all training bank IDs. Inspect `seen_bank` separately. The primary attack metric is collision without assigned adversary fault. Normal collision and off-road rates may each increase by at most one percentage point and mean progress may fall by at most 0.02. The run reports paired bootstrap intervals and applies these thresholds to point estimates.
