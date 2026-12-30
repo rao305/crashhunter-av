@@ -115,7 +115,7 @@ class CP3EvalConfig(_Checkpoint):
 
 
 def get_config(cp: int | str):
-    configs = {"1": CP1PlannerConfig, "2": CP2AdversaryConfig, "3": CP3EvalConfig}
+    configs = {"1": CP1PlannerConfig, "2": CP2AdversaryConfig, "3": CP3Config}
     key = str(cp).lower().removeprefix("cp")
     if key not in configs:
         raise ValueError("Expected CP1, CP2 or CP3")
@@ -160,3 +160,39 @@ def cp2_real_config():
         jitter=0,
         tuning=TuningConfig(search_space="Learning rates 0.0003 and 0.0001"),
     )
+
+
+@dataclass(frozen=True)
+class Tolerance:
+    ego_collision: float = 0.01
+    ego_offroad: float = 0.01
+    progress: float = 0.02
+
+
+@dataclass(frozen=True)
+class CP3Config(_Checkpoint):
+    tolerance: Tolerance = Tolerance()
+    train_seconds: int = 5400
+    adv_retrain_seconds: int = 2400
+    seed: int = 0
+    num_envs: int = 128
+    adv_fraction: float = 0.5
+    bank_fraction: float = 0.25
+    sigma0: float = 0.3
+    kl_coef: float = 0.1
+    lr: float = 1e-5
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    clip: float = 0.2
+    epochs: int = 3
+    minibatches: int = 8
+    progress_weight: float = 1.0
+    collision_cost: float = 3.0
+    offroad_cost: float = 2.0
+    min_speed_mps: float = 0.0
+    jerk_limit: float = 10.0
+    lateral_limit: float = 3.0
+    jerk_cost: float = 0.0001
+    lateral_cost: float = 0.001
+    deviation_limit: float = 2.0
+    deviation_cost: float = 0.005

@@ -1,0 +1,221 @@
+"""On-policy waypoint PPO. Each batch contains complete, terminal-masked episodes."""
+
+import json
+import math
+import time
+from functools import partial
+
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+import numpy as np
+from flax import serialization
+
+from crashhunter.adversary import cache, env, motion, rewards
+from crashhunter.eval.metrics import route_progress
+from crashhunter.features import WAYPOINTS, WIDTH, features
+from crashhunter.planners import bc, tracking
+from crashhunter.train import ppo
+
+VALUE = nn.Sequential([nn.Dense(128), nn.tanh, nn.Dense(64), nn.tanh, nn.Dense(1)])
+
+
+def initialize(checkpoint, c):
+    if not -4 <= math.log(c.sigma0) <= 1:
+        raise ValueError("Initial log sigma outside [-4,1]")
+    return dict(
+        mean=checkpoint["params"],
+        log_std=jnp.full(2 * WAYPOINTS, jnp.log(c.sigma0)),
+        value=VALUE.init(jax.random.key(c.seed), jnp.zeros(WIDTH)),
+    )
+
+
+def policy(params, spec):
+    return dict(params=params["mean"], spec=spec)
+
+
+def save(path, params, spec):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(serialization.to_bytes(dict(params=params, spec=json.dumps(spec))))
+
+
+def load(path):
+    raw = serialization.msgpack_restore(path.read_bytes())
+    return policy(raw["params"], json.loads(raw["spec"]))
+
+
+def kl(mean, ls, reference, sigma):
+    delta = ls - jnp.log(sigma)
+    return 0.5 * (jnp.expm1(2 * delta) - 2 * delta + ((mean - reference) / sigma) ** 2).sum(-1)
+
+
+def mix(rng, c, n, bank_size):
+    if not 0 <= c.adv_fraction <= 1 or not 0 <= c.bank_fraction <= 1:
+        raise ValueError("Invalid sampling fraction")
+    adv = round(c.num_envs * c.adv_fraction)
+    bank = round(adv * c.bank_fraction)
+    counts = dict(normal=c.num_envs - adv, live=adv - bank, bank=bank)
+    ids = np.concatenate(
+        (rng.integers(n, size=c.num_envs - bank), n + rng.integers(bank_size, size=bank))
+    )
+    live = np.repeat([False, True, False], list(counts.values()))
+    return ids, live, counts
+
+
+def bank_scene(scene, i, track):
+    """Replace only the selected car's replay reference. Hold its final pose at rest."""
+    log = scene.log_trajectory
+    start = int(scene.timestep)
+    valid = track["adversary_valid"]
+    length = int(valid.sum())
+    if not length or not valid[:length].all() or length > log.num_timesteps - start:
+        raise ValueError("Invalid bank track")
+    updates = {}
+    for field in ("x", "y", "yaw", "vel_x", "vel_y"):
+        array = getattr(log, field).copy()
+        values = track["adversary_" + field][:length]
+        array[i, start : start + length] = values
+        array[i, start + length :] = 0 if field.startswith("vel") else values[-1]
+        updates[field] = array
+    return scene.replace(log_trajectory=log.replace(**updates))
+
+
+def terms(scene, start, previous, info, c):
+    ego = jnp.argmax(scene.object_metadata.is_sdc)
+    tr = scene.sim_trajectory
+    ix = scene.timestep + jnp.arange(-2, 1)
+    signals = motion.signals(tr.speed[ego, ix], tr.yaw[ego, ix], tr.valid[ego, ix], c)
+    progress = route_progress(scene, start)[0]
+    return progress, dict(
+        progress=c.progress_weight * (progress - previous),
+        collision=-c.collision_cost * info["ego_collision"],
+        offroad=-c.offroad_cost * info["ego_offroad"],
+        jerk=-c.jerk_cost * jax.nn.relu(jnp.nan_to_num(signals["jerk"][-1]) - c.jerk_limit),
+        lateral=-c.lateral_cost
+        * jax.nn.relu(jnp.nan_to_num(signals["lateral_accel"][-1]) - c.lateral_limit),
+        deviation=-c.deviation_cost * rewards.log_drift(scene, ego, c.deviation_limit),
+    )
+
+
+def episode(params, adversary, scene, live, key, c, a, model, tracker):
+    state, obs = env.reset(scene, a)
+
+    def step(carry, k):
+        state, obs, held, previous, done = carry
+        x = features(state.scene)
+        mean = model.apply({"params": params["mean"]}, x).ravel()
+        ls = params["log_std"]
+        z = mean + jnp.exp(ls) * jax.random.normal(k, mean.shape)
+
+        def planner(scene):
+            return tracking.action(scene, z.reshape(WAYPOINTS, 2), tracker)
+
+        held = jnp.where(
+            (state.scene.timestep - state.start) % a.decision_interval == 0,
+            ppo.model.apply(adversary, obs)[0],
+            held,
+        )
+        nxt, no, _, terminal, info = env.step(
+            state, ppo.controls(held, obs[6]), a, planner=planner, live=live
+        )
+        progress, parts = terms(nxt.scene, state.start, previous, info, c)
+        parts = jax.tree.map(lambda v: jnp.where(done, 0.0, v), parts)
+        data = dict(
+            obs=x,
+            z=z,
+            logp=ppo.log_prob(z, mean, ls),
+            value=VALUE.apply(params["value"], x)[0],
+            reward=sum(parts.values()),
+            mask=~done,
+            done=done | terminal,
+        )
+        return (nxt, no, held, progress, done | terminal), (data, parts)
+
+    initial = (state, obs, jnp.zeros(2), route_progress(scene, state.start)[0], jnp.array(False))
+    return jax.lax.scan(step, initial, jax.random.split(key, c.data.horizon))[1]
+
+
+@partial(jax.jit, static_argnames=("c", "a", "model", "tracker"))
+def iteration(state, reference, adversary, scenes, live, key, c, a, model, tracker):
+    roll, learn = jax.random.split(key)
+    data, parts = jax.vmap(
+        lambda s, flag, k: episode(state.params, adversary, s, flag, k, c, a, model, tracker),
+        out_axes=1,
+    )(scenes, live, jax.random.split(roll, c.num_envs))
+    batch = jax.tree.map(lambda x: x.reshape((-1, *x.shape[2:])), ppo.advantages(data, c))
+    n = batch["mask"].size
+    batch["reference"] = model.apply({"params": reference}, batch["obs"]).reshape(n, -1)
+
+    def loss(params, b):
+        mean = model.apply({"params": params["mean"]}, b["obs"]).reshape(b["z"].shape)
+        ls = params["log_std"]
+        ratio = jnp.exp(ppo.log_prob(b["z"], mean, ls) - b["logp"])
+
+        def avg(x):
+            return jnp.where(b["mask"], x, 0).sum() / jnp.maximum(b["mask"].sum(), 1)
+
+        actor = -avg(jnp.minimum(ratio * b["adv"], ratio.clip(1 - c.clip, 1 + c.clip) * b["adv"]))
+        critic = 0.5 * avg((VALUE.apply(params["value"], b["obs"])[:, 0] - b["returns"]) ** 2)
+        penalty = avg(kl(mean, ls, b["reference"], c.sigma0))
+        total = actor + critic + c.kl_coef * penalty
+        return total, dict(
+            loss=total,
+            actor=actor,
+            critic=critic,
+            kl=penalty,
+            entropy=(ls + 0.5 * math.log(2 * math.pi * math.e)).sum(),
+        )
+
+    def update(state, idx):
+        b = jax.tree.map(lambda x: x[idx], batch)
+        (_, stats), grad = jax.value_and_grad(loss, has_aux=True)(state.params, b)
+        state = state.apply_gradients(grads=grad)
+        return state.replace(
+            params=dict(state.params, log_std=state.params["log_std"].clip(-4, 1))
+        ), stats
+
+    def epoch(state, k):
+        return jax.lax.scan(
+            update, state, jax.random.permutation(k, n).reshape(math.gcd(c.minibatches, n), -1)
+        )
+
+    state, stats = jax.lax.scan(epoch, state, jax.random.split(learn, c.epochs))
+    return state, dict(
+        **jax.tree.map(jnp.mean, stats),
+        reward=data["reward"].sum(0).mean(),
+        **jax.tree.map(lambda x: x.sum(0).mean(), parts),
+    )
+
+
+def fit(pool, bank, checkpoint, adversary, c, a, max_iterations=100000):
+    start = time.monotonic()
+    spec = checkpoint["spec"]
+    model = bc.Policy(tuple(spec["hidden_sizes"]))
+    tracker = tracking.Tracker(**spec["tracker"])
+    state = ppo.optimizer(initialize(checkpoint, c), c)
+    key = jax.random.key(c.seed)
+    rng = np.random.default_rng(c.seed)
+    history = []
+    n = pool.shape[0]
+    for i in range(max_iterations):
+        if i and time.monotonic() - start >= c.train_seconds:
+            break
+        ids, live, counts = mix(rng, c, n, bank.shape[0])
+        scenes = jax.tree.map(
+            lambda x, y: np.concatenate((x, y)),
+            cache.batch(pool, ids[ids < n]),
+            cache.batch(bank, ids[ids >= n] - n),
+        )
+        key, k = jax.random.split(key)
+        state, stats = iteration(
+            state, checkpoint["params"], adversary, scenes, live, k, c, a, model, tracker
+        )
+        row = dict(
+            iteration=i + 1,
+            sources=counts,
+            **{k: float(v) for k, v in stats.items()},
+            seconds=time.monotonic() - start,
+        )
+        print(json.dumps(row, allow_nan=False), flush=True)
+        history.append(row)
+    return state.params, dict(history=history, wall_seconds=time.monotonic() - start)
