@@ -13,18 +13,30 @@ sha256sum checkpoints/cp1.msgpack
 scp -P "$POD_PORT" /tmp/cp2-source.tar.gz checkpoints/cp1.msgpack "root@$POD_HOST:/workspace/"
 ```
 
-On the pod substitute the revision and checkpoint digest printed above. Run inside a persistent terminal session.
+For an A5000, use this launch command on the pod with the revision and checkpoint digest printed above. Run as the container command or forward stdout to the container log from a persistent session. Provision a configured `runpodctl` on PATH and `RUNPOD_POD_ID` before startup. The external launcher must terminate the pod if no `CP2 STAGE` line appears in the container log within 15 minutes of pod start. An in-script watchdog cannot detect a script that never starts.
 
 ```bash
 mkdir -p /workspace/crashhunter
 cd /workspace/crashhunter
 tar -xzf /workspace/cp2-source.tar.gz
+export AUTO_TERMINATE_ON_FAILURE=1 IDLE_MINUTES=20 WATCHDOG_POLL_SECONDS=30
+export HEARTBEAT_SECONDS=60 SUCCESS_IDLE_TERMINATE_MINUTES=60
 GIT_COMMIT='<source-sha>' BC_CHECKPOINT=/workspace/cp1.msgpack \
 BC_CHECKPOINT_SHA256='<checkpoint-sha256>' \
 CP2_TUNE_SECONDS=1500 CP2_TRAIN_SECONDS=5400 bash scripts/pod_run_cp2.sh
 ```
 
 For a clone use `GIT_COMMIT=$(git rev-parse HEAD)`. The override takes precedence over Git HEAD and a missing revision becomes null. The launcher installs uv if needed, syncs frozen Python 3.11 dependencies, installs the matching JAX CUDA extra and runs GPU smoke before checking GCS access to the first shard of each split. It verifies both committed manifests without regenerating them. A digest mismatch stops the run. Without a checkpoint, explicitly set `CP2_TRAIN_BC=1` to run CP1 cache and training and omit the digest for a new model. Retrieve that new BC file separately. To run the secondary IDM target set `CP2_EGO=idm` instead. It skips the checkpoint stage. Keep separate archives for each run.
+
+## Progress and shutdown
+
+Each stage prints `CP2 STAGE <name> start`, beginning with `0-preflight`. Before any uv work, `nvidia-smi -L` must succeed and list a GPU. Image Python checks PyTorch CUDA availability and a tensor operation, falling back to the driver via ctypes (`cuInit` and `cuDeviceGetCount`) when PyTorch cannot be imported. After install, `JAX_PLATFORMS=cuda` smoke requires a GPU backend, device and jitted GPU matrix product. A fresh render install uses the same checks.
+
+The run watchdog polls log size every `WATCHDOG_POLL_SECONDS` (30 by default). After `IDLE_MINUTES` (20 by default) without growth it stops the run with `rc=124 reason=idle`. Long stages emit heartbeats every `HEARTBEAT_SECONDS` (60 by default), including installation, compilation and holdout scoring. Cache progress appears every 100 scenes. Heartbeats show liveness only. A stalled computation can still emit them, so enforce an independent allocation deadline.
+
+On failure look for `CP2 FAILED stage=<name> rc=<n>` or `CP2 CLIPS FAILED stage=<name> rc=<n>` followed by the last 50 log lines. By default the script attempts pod removal, then stop if removal fails. Set `AUTO_TERMINATE_ON_FAILURE=0` to debug manually. Check pod state externally if the CLI or pod ID is missing or shutdown fails.
+
+**Download the tarball before the UTC deadline on the DONE line. Termination destroys local files.** The detached timer defaults to 60 minutes. Set `SUCCESS_IDLE_TERMINATE_MINUTES=0` to disable it independently of failure handling. SCP does not extend the deadline. Starting render cancels the old timer via `/workspace/.cp2_keepalive` and successful render starts a fresh window. Reapply the exports in a new shell. Running `pod_finish.sh`, even a dry run, cancels the timer, so complete shutdown manually afterward.
 
 ## Budget
 
@@ -83,13 +95,13 @@ mkdir -p clips/cp2
 tar -xzf crashhunter_cp2_clips.tar.gz -C clips/cp2
 ```
 
-The archive contains `<scenario_id>_seed<seed>.mp4` files and `clips.json` with the renderer revision, frame counts, collision details, check status and per-file hashes. The launcher leaves the pod running.
+The archive contains `<scenario_id>_seed<seed>.mp4` files and `clips.json` with the renderer revision, frame counts, collision details, check status and per-file hashes. The pod stays up until the new deadline.
 
 For a fresh pod inject the same credential secret as in Launch and upload. Upload the source, original CP2 archive and matching BC checkpoint to `/workspace`, create the checkout directory and unpack the source there. Run `RENDER_SOURCE=womd GIT_COMMIT='<renderer-sha>' bash scripts/pod_render_cp2.sh`. This also happens automatically when the local validation index is missing. The archive's index alone cannot supply scenes. The loader probes first records to locate manifest shard boundaries, then streams the selected validation shards.
 
 ## Retrieval and termination
 
-Wait for `CP2 DONE`. The launcher leaves the pod running because removing it destroys the local archive. Billing continues. On the receiving machine run
+Wait for `CP2 DONE`. Retrieve the archive before the printed deadline. Billing continues. On the receiving machine run
 
 ```bash
 scp -P "$POD_PORT" "root@$POD_HOST:/workspace/crashhunter_cp2_artifacts.tar.gz" .

@@ -51,7 +51,7 @@ def build(iterator, directory, sha, shard_size=256):
         shards.append(name)
         batch.clear()
 
-    for name, scene in iterator:
+    for number, (name, scene) in enumerate(iterator, 1):
         ok, code, i = jax.device_get(inspect_candidate(scene))
         counts[REASONS[int(code)]] += 1
         if ok:
@@ -59,6 +59,10 @@ def build(iterator, directory, sha, shard_size=256):
             batch.append(dict(flatten(jax.device_get(scene))))
             if len(batch) == shard_size:
                 flush()
+        if number % 100 == 0:
+            print(
+                f"cache split={directory.name} scenes={number} qualified={len(entries)}", flush=True
+            )
     if batch:
         flush()
     index = dict(

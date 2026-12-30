@@ -8,10 +8,11 @@ import jax.numpy as jnp
 
 def main():
     print("Devices", jax.devices())
-    if jax.default_backend() not in ("gpu", "cuda"):
+    gpus = [device for device in jax.devices() if device.platform == "gpu"]
+    if jax.default_backend() != "gpu" or not gpus:
         raise SystemExit("GPU smoke check requires a JAX GPU/CUDA backend")
-    value = jax.jit(lambda x: (x @ x).mean())(jnp.ones((1024, 1024)))
-    if float(value) != 1024:
+    value = jax.jit(lambda x: (x @ x).mean())(jnp.ones((1024, 1024), device=gpus[0]))
+    if value.device != gpus[0] or float(value) != 1024:
         raise SystemExit("GPU matrix product failed")
     print("GPU matrix product passed")
 

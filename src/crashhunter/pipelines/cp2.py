@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -163,6 +164,24 @@ def main():
     args = parser.parse_args()
     if args.seconds is None:
         args.seconds = 1500 if args.stage == "tune" else 5400
+    stop = threading.Event()
+    interval = float(os.getenv("HEARTBEAT_SECONDS", "60"))
+
+    def heartbeat():
+        start = time.monotonic()
+        while not stop.wait(interval):
+            print(
+                f"heartbeat stage={args.stage} elapsed={time.monotonic() - start:.0f}", flush=True
+            )
+
+    threading.Thread(target=heartbeat, daemon=True).start()
+    try:
+        execute(args)
+    finally:
+        stop.set()
+
+
+def execute(args):
     if args.stage not in ("credentials", "cache"):
         return run(args)
     path = setup_credentials()

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-archive=${OUT_TARBALL:-/workspace/crashhunter_cp2_artifacts.tar.gz}
+# shellcheck source=scripts/pod_guard.sh
+source "$(dirname "$0")/pod_guard.sh"
+cancel_timer
+archive=${OUT_TARBALL:-$workspace/crashhunter_cp2_artifacts.tar.gz}
 : "${EXPECTED_SHA256:?Set EXPECTED_SHA256 from the downloaded copy}"
 : "${RUNPOD_POD_ID:?Missing RUNPOD_POD_ID}"
 digest=$(sha256sum < "$archive")

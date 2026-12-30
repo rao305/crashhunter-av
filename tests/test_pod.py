@@ -7,7 +7,7 @@ def test_script():
     script = Path("scripts/pod_run_cp1.sh")
     subprocess.run(["bash", "-n", script], check=True)
     if shutil.which("shellcheck"):
-        subprocess.run(["shellcheck", script], check=True)
+        subprocess.run(["shellcheck", "-x", script], check=True)
     text = script.read_text()
     assert "set -euo pipefail" in text and "set -x" not in text
     assert "echo $GOOGLE" not in text
@@ -86,7 +86,7 @@ def test_cp2_scripts(tmp_path):
     for script in (finish, Path("scripts/pod_run_cp2.sh"), Path("scripts/pod_render_cp2.sh")):
         subprocess.run(["bash", "-n", script], check=True)
         if shutil.which("shellcheck"):
-            subprocess.run(["shellcheck", script], check=True)
+            subprocess.run(["shellcheck", "-x", script], check=True)
     archive = tmp_path / "fake"
     archive.write_bytes(b"TEST ONLY")
     env = dict(OUT_TARBALL=str(archive), RUNPOD_POD_ID="fake", PATH="/usr/bin:/bin")
