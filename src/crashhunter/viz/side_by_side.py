@@ -283,11 +283,9 @@ def panel(ax, rollout, title, *, comparison=False):
         else "no collision"
     )
     ax.set_title(f"{title}   /   {event}", color="white", fontsize=13, pad=12)
-    flags = f"at-fault {row['at_fault']}    realism penalty {row['realism_penalty']}"
-    if comparison:
-        flags = (
-            f"not-at-fault collision {row['not_at_fault_collision']}    at-fault {row['at_fault']}"
-        )
+    fault = None
+    if collided:
+        fault = "adversary at fault" if bool(row["at_fault"]) else "planner at fault"
     label = ax.text(
         0.5,
         -0.05,
@@ -367,7 +365,10 @@ def panel(ax, rollout, title, *, comparison=False):
 
         x, y = xy[ego]
         ax.set(xlim=(x - 30, x + 30), ylim=(y - 30, y + 30))
-        label.set_text(f"frame {t:02d}    {t / FPS:.1f} s       {flags}")
+        footer = f"frame {t:02d}    {t / FPS:.1f} s"
+        if fault:
+            footer += f"  ·  {fault}"
+        label.set_text(footer)
 
     return draw
 
