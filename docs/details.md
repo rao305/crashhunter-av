@@ -20,7 +20,7 @@ WOMD credentials are read at runtime and never committed; `scripts/check_credent
 
 ## Videos
 
-- [CP2 trained adversary causes a side collision with the BC planner that log replay does not; the adversary is not at fault](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp2_bc_crash_75ae707721eb23b4.mp4)
+- [CP2 trained adversary causes a side collision with the BC planner that log replay does not; the planner is at fault](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp2_bc_crash_3194f358bdaa9c35.mp4)
 - [held-out bank scene, retrained adversary; BC has a not-at-fault side collision at 3.8 s, robust avoids it](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp3_heldout_save_retrained_1dba07c89b34f576.mp4)
 - [held-out bank scene, retrained adversary; BC has a not-at-fault side collision at 4.8 s, robust avoids it](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp3_heldout_save_retrained_951282de886533f5.mp4)
 - [held-out bank scene, retrained adversary; BC has a not-at-fault side collision at 3.0 s, robust avoids it](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp3_heldout_save_retrained_e0420d0bab440a4d.mp4)

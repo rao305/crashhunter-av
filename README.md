@@ -28,7 +28,7 @@ Clips are GitHub Release assets: selected examples, not representative.
 
 ![Another held-out save: BC crashes at 3.8 s on the left, the robust planner avoids it on the right](docs/figures/cp3_save_1dba.gif)
 
-- [CP2 side-collision clip](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp2_bc_crash_75ae707721eb23b4.mp4)
+- [CP2 side-collision clip](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp2_bc_crash_3194f358bdaa9c35.mp4)
 - [held-out save, BC crash at 3.8 s](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp3_heldout_save_retrained_1dba07c89b34f576.mp4)
 - [held-out save, BC crash at 3.0 s (hero)](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp3_heldout_save_retrained_e0420d0bab440a4d.mp4)
 - [held-out save, BC crash at 4.8 s](https://github.com/rao305/crashhunter-av/releases/download/cp4-videos/cp3_heldout_save_retrained_951282de886533f5.mp4)
