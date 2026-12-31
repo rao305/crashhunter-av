@@ -72,29 +72,51 @@ def _footer_text(ax, draw):
 def test_footer_fault_phrases():
     scene = make_scene("straight")
 
-    not_at_fault_row = _rollout(
+    planner_at_fault_row = _rollout(
         scene, collided=True, collision=5, hit=np.array([False, False, True])
     )
-    not_at_fault_row[0]["not_at_fault_collision"] = True
-    collision_footer = _footer_text(*_panel(scene, not_at_fault_row))
+    planner_at_fault_row[0]["at_fault"] = False
+    planner_at_fault_row[0]["not_at_fault_collision"] = True
+    collision_footer = _footer_text(*_panel(scene, planner_at_fault_row))
     assert "frame 00    0.0 s" in collision_footer
     assert "  ·  " in collision_footer
-    assert "adversary at fault" in collision_footer
-    assert "planner at fault" not in collision_footer
+    assert "planner at fault" in collision_footer
+    assert "adversary at fault" not in collision_footer
     assert "realism" not in collision_footer
 
-    at_fault_row = _rollout(scene, collided=True, collision=5, hit=np.array([False, False, True]))
-    at_fault_row[0]["at_fault"] = True
-    ax, draw = _panel(scene, at_fault_row)
+    adversary_at_fault_row = _rollout(
+        scene, collided=True, collision=5, hit=np.array([False, False, True])
+    )
+    adversary_at_fault_row[0]["at_fault"] = True
+    ax, draw = _panel(scene, adversary_at_fault_row)
     footer = _footer_text(ax, draw)
-    assert "planner at fault" in footer
-    assert "adversary at fault" not in footer
+    assert "adversary at fault" in footer
+    assert "planner at fault" not in footer
     assert "realism" not in footer
 
     ax, draw = _panel(scene, _rollout(scene))
     footer = _footer_text(ax, draw)
     assert "at fault" not in footer
     assert "realism" not in footer
+
+
+def test_collision_title_category_mapping():
+    scene = make_scene("straight")
+    cases = {
+        "side": "collision at 5 · side impact",
+        "struck_from_behind": "collision at 5 · rear-end",
+        "ego_at_fault_front": "collision at 5 · front impact",
+        "other": "collision at 5",
+        "unknown": "collision at 5",
+    }
+    for raw, expected in cases.items():
+        row = _rollout(scene, collided=True, collision=5)
+        row[0]["category"] = raw
+        ax, _ = _panel(scene, row)
+        assert ax.get_title() == f"test   /   {expected}"
+
+    ax, _ = _panel(scene, _rollout(scene))
+    assert ax.get_title() == "test   /   no collision"
 
 
 def test_collision_highlight_persists_after_first_collision():
