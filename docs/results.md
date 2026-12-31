@@ -26,4 +26,4 @@ CP3 run 3 evaluates the robust planner's selected checkpoint (iteration 4103); n
 
 Note: CPU re-rollout (same 60 held-out bank scenes, same checkpoints) matched BC counts but gave robust 50 not-at-fault collisions vs reported 49 against the retrained adversary (7 saves, 1 loss vs 8 and 1) and 57 vs 56 against the frozen one. Table keeps run 3 numbers.
 
-In that re-rollout the retrained adversary still crashed BC 56 times against robust's 50, for 7 saves and 1 loss.
+The counts come from `/workspace/crashhunter-artifacts/cp4/scan-retrained/report.json` (a CPU re-rollout against the retrained adversary): BC 56 not-at-fault collisions versus the robust planner's 50, so discordant pairs b=7 (saves: BC crashed, robust did not) and c=1 (loss: robust crashed, BC did not). Exact two-sided binomial (McNemar) p = 2·P(X≤1 | n=8, 0.5) = 18/256 = 0.0703.

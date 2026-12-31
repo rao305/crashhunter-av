@@ -18,7 +18,7 @@ Finding rare failure cases is the expensive part of validating a self-driving st
 | CP3 | held-out bank (60) | not-at-fault collision, frozen | 60 | 56 |
 | CP3 | held-out bank (60) | not-at-fault collision, retrained | 56 (93.3%) | 49 (81.7%) |
 
-The CP2 adversary caused not-at-fault collisions on 10.8% of 997 held-out scenes versus 0.6% for log replay. Fine-tuning helped on the mined crash scenes held out of training, but on the broader held-out validation set the robust planner regressed against the frozen adversary, so the done criteria were not met (issue [#24](https://github.com/rao305/crashhunter-av/issues/24)). A CPU re-rollout of the same holdout scenes gave robust 50 not-at-fault collisions instead of the reported 49 against the retrained adversary, and 57 instead of 56 against the frozen one; see [results](docs/results.md). Full numbers and intervals are in [docs/results.md](docs/results.md).
+The CP2 adversary caused not-at-fault collisions on 10.8% of 997 held-out scenes versus 0.6% for log replay. Fine-tuning helped on the mined crash scenes held out of training, but on the broader held-out validation set the robust planner regressed against the frozen adversary, so the done criteria were not met (issue [#24](https://github.com/rao305/crashhunter-av/issues/24)). A CPU rerun of the 60 held-out crash scenes against the retrained adversary gave 50 not-at-fault collisions for the robust planner versus 56 for BC (7 saves, 1 loss, exact McNemar p=0.070), one above the reported 49 for the robust planner; against the frozen adversary the rerun gave the robust planner 57 instead of the reported 56. See [results](docs/results.md).
 
 ## Clips
 
