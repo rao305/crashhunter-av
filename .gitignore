@@ -36,6 +36,7 @@ wandb/
 # Large files
 *.mp4
 *.gif
+!docs/figures/*.gif
 *.webm
 *.msgpack
 *.ckpt
