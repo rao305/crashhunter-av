@@ -72,23 +72,23 @@ def _footer_text(ax, draw):
 def test_footer_fault_phrases():
     scene = make_scene("straight")
 
-    collision_footer = _footer_text(
-        *_panel(
-            scene, _rollout(scene, collided=True, collision=5, hit=np.array([False, False, True]))
-        )
+    not_at_fault_row = _rollout(
+        scene, collided=True, collision=5, hit=np.array([False, False, True])
     )
+    not_at_fault_row[0]["not_at_fault_collision"] = True
+    collision_footer = _footer_text(*_panel(scene, not_at_fault_row))
     assert "frame 00    0.0 s" in collision_footer
     assert "  ·  " in collision_footer
-    assert "planner at fault" in collision_footer
-    assert "adversary at fault" not in collision_footer
+    assert "adversary at fault" in collision_footer
+    assert "planner at fault" not in collision_footer
     assert "realism" not in collision_footer
 
-    adversary_row = _rollout(scene, collided=True, collision=5, hit=np.array([False, False, True]))
-    adversary_row[0]["at_fault"] = True
-    ax, draw = _panel(scene, adversary_row)
+    at_fault_row = _rollout(scene, collided=True, collision=5, hit=np.array([False, False, True]))
+    at_fault_row[0]["at_fault"] = True
+    ax, draw = _panel(scene, at_fault_row)
     footer = _footer_text(ax, draw)
-    assert "adversary at fault" in footer
-    assert "planner at fault" not in footer
+    assert "planner at fault" in footer
+    assert "adversary at fault" not in footer
     assert "realism" not in footer
 
     ax, draw = _panel(scene, _rollout(scene))
