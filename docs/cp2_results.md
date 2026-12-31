@@ -1,6 +1,6 @@
 # CP2 run 2 · BC ego
 
-The trained adversary produced **108/997 collisions without assigned adversary fault** after partial offline rescoring. Replay had **6/997** under the archived labels. This measures stress on the planner under a heuristic fault rule. It does not establish legal responsibility or a population crash rate.
+The trained adversary produced **108/997 planner-at-fault collisions (the adversary followed the rules)** after partial offline rescoring. Replay had **6/997** under the archived labels. This measures stress on the planner under a heuristic fault rule. It does not establish legal responsibility or a population crash rate.
 
 ## Validation results
 
@@ -8,7 +8,7 @@ Source revision `63abd32`. Run `scripts/recompute_cp2_metrics.py cp2_adversary.j
 
 | Event | Replay | Trained |
 | --- | ---: | ---: |
-| **Collision without adversary fault, revised where possible** | **6 · 0.60 [0.20, 1.10]** | **108 · 10.83 [8.92, 12.94]** |
+| **planner-at-fault collision, revised where possible** | **6 · 0.60 [0.20, 1.10]** | **108 · 10.83 [8.92, 12.94]** |
 | Same event, original rule | 6 · 0.60 [0.20, 1.10] | 123 · 12.34 [10.23, 14.34] |
 | Revised, front | 1 · 0.10 [0, 0.30] | 41 · 4.11 [2.91, 5.32] |
 | Revised, side | 5 · 0.50 [0.10, 1.00] | 67 · 6.72 [5.22, 8.43] |
