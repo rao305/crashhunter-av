@@ -63,6 +63,40 @@ def test_road_uses_surfaces_and_lines_without_scatter():
     assert centerlines and centerlines[0].get_linestyle() != "-"
 
 
+def _footer_text(ax, draw):
+    draw(0)
+    (label,) = [text for text in ax.texts if "frame" in text.get_text()]
+    return label.get_text()
+
+
+def test_footer_fault_phrases():
+    scene = make_scene("straight")
+
+    collision_footer = _footer_text(
+        *_panel(
+            scene, _rollout(scene, collided=True, collision=5, hit=np.array([False, False, True]))
+        )
+    )
+    assert "frame 00    0.0 s" in collision_footer
+    assert "  ·  " in collision_footer
+    assert "planner at fault" in collision_footer
+    assert "adversary at fault" not in collision_footer
+    assert "realism" not in collision_footer
+
+    adversary_row = _rollout(scene, collided=True, collision=5, hit=np.array([False, False, True]))
+    adversary_row[0]["at_fault"] = True
+    ax, draw = _panel(scene, adversary_row)
+    footer = _footer_text(ax, draw)
+    assert "adversary at fault" in footer
+    assert "planner at fault" not in footer
+    assert "realism" not in footer
+
+    ax, draw = _panel(scene, _rollout(scene))
+    footer = _footer_text(ax, draw)
+    assert "at fault" not in footer
+    assert "realism" not in footer
+
+
 def test_collision_highlight_persists_after_first_collision():
     scene = make_scene("straight")
     hit = np.array([False, False, True])
