@@ -18,4 +18,4 @@ The main contrast: the three papers optimize per scenario with gradients or late
 | Simulation | LiDAR stack | CARLA | nuScenes-based | Waymax (WOMD) |
 | Target planner | full stack | imitation | rule-based | BC waypoint |
 
-The results are mixed. The adversary finds many crashes for BC: 108/997 not-at-fault collisions versus 6 for log replay. The robust planner reduces not-at-fault collisions on held-out mined crash scenes but regresses on general held-out validation against the frozen adversary. Numbers are in the README results table.
+The results are mixed. The adversary finds many crashes for BC: 108/997 planner-at-fault collisions (the adversary followed the rules) versus 6 for log replay. The robust planner reduces planner-at-fault collisions (the adversary followed the rules) on held-out mined crash scenes but regresses on general held-out validation against the frozen adversary. Numbers are in the README results table.
