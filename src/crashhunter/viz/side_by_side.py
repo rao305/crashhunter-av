@@ -31,6 +31,11 @@ ROAD_LINE_TYPES = frozenset(range(5, 14))
 BROKEN_ROAD_LINES = frozenset({6, 9, 10, 13})
 YELLOW_ROAD_LINES = frozenset({9, 10, 11, 12, 13})
 CROSSWALK_TYPE = 18
+CATEGORY_LABELS = {
+    "side": "side impact",
+    "struck_from_behind": "rear-end",
+    "ego_at_fault_front": "front impact",
+}
 
 
 def heading_vector(yaw):
@@ -277,18 +282,17 @@ def panel(ax, rollout, title, *, comparison=False):
     burst.set_visible(False)
     ax.add_collection(burst)
 
-    event = (
-        f"collision at {row['first_collision_step']} · {row['category']}"
-        if row["collided"]
-        else "no collision"
-    )
+    if row["collided"]:
+        category = CATEGORY_LABELS.get(row["category"])
+        event = f"collision at {row['first_collision_step']}"
+        if category:
+            event += f" · {category}"
+    else:
+        event = "no collision"
     ax.set_title(f"{title}   /   {event}", color="white", fontsize=13, pad=12)
     fault = None
     if collided:
-        not_at_fault = row.get("not_at_fault_collision")
-        if not_at_fault is None:
-            not_at_fault = not bool(row["at_fault"])
-        fault = "adversary at fault" if bool(not_at_fault) else "planner at fault"
+        fault = "adversary at fault" if bool(row["at_fault"]) else "planner at fault"
     label = ax.text(
         0.5,
         -0.05,
