@@ -285,7 +285,10 @@ def panel(ax, rollout, title, *, comparison=False):
     ax.set_title(f"{title}   /   {event}", color="white", fontsize=13, pad=12)
     fault = None
     if collided:
-        fault = "adversary at fault" if bool(row["at_fault"]) else "planner at fault"
+        not_at_fault = row.get("not_at_fault_collision")
+        if not_at_fault is None:
+            not_at_fault = not bool(row["at_fault"])
+        fault = "adversary at fault" if bool(not_at_fault) else "planner at fault"
     label = ax.text(
         0.5,
         -0.05,
